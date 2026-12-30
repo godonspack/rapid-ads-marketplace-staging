@@ -2702,10 +2702,10 @@ async function handleAdminMarketplaceCampaigns(request,env) {
   try {
     const {db,body}=await marketplaceAuthenticateAdmin(request,env);
     const status=String(body.status||"PENDING_REVIEW").toUpperCase();
-    if(!["PENDING_REVIEW","ACTIVE","PAUSED","REJECTED","COMPLETED","CANCELLED","ALL"].includes(status)) return jsonResponse({ok:false,error:"Invalid campaign status filter."},400);
+    if(!["DRAFT","PENDING_REVIEW","ACTIVE","PAUSED","REJECTED","COMPLETED","CANCELLED","ALL"].includes(status)) return jsonResponse({ok:false,error:"Invalid campaign status filter."},400);
     const rows=status==="ALL"
-      ? await db.prepare(`SELECT id,advertiser_telegram_id,campaign_type,title,telegram_url,reward_units,max_completions,budget_units,status,created_at FROM marketplace_campaigns ORDER BY created_at DESC LIMIT 200`).all()
-      : await db.prepare(`SELECT id,advertiser_telegram_id,campaign_type,title,telegram_url,reward_units,max_completions,budget_units,status,created_at FROM marketplace_campaigns WHERE status=? ORDER BY created_at DESC LIMIT 200`).bind(status).all();
+      ? await db.prepare(`SELECT id,advertiser_telegram_id,campaign_type,title,description,telegram_url,duration_seconds,reward_units,max_completions,budget_units,status,review_note,created_at,updated_at FROM marketplace_campaigns ORDER BY created_at DESC LIMIT 200`).all()
+      : await db.prepare(`SELECT id,advertiser_telegram_id,campaign_type,title,description,telegram_url,duration_seconds,reward_units,max_completions,budget_units,status,review_note,created_at,updated_at FROM marketplace_campaigns WHERE status=? ORDER BY created_at DESC LIMIT 200`).bind(status).all();
     return jsonResponse({ok:true,campaigns:rows.results||[]});
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to load campaigns."},error instanceof DeviceAdminError?403:401); }
 }
