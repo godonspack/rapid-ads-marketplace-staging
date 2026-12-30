@@ -249,6 +249,10 @@ export default {
         return await handleMarketplaceCampaignCreate(request, env);
       }
 
+      if (path === "/marketplace/campaign-update" && request.method === "POST") {
+        return await handleMarketplaceCampaignUpdate(request, env);
+      }
+
       if (path === "/marketplace/campaign-submit" && request.method === "POST") {
         return await handleMarketplaceCampaignSubmit(request, env);
       }
@@ -2577,7 +2581,7 @@ async function handleMarketplaceDashboard(request, env) {
     if (advertiser.status !== "ACTIVE") return jsonResponse({ ok:false,error:"Your advertiser account is suspended." },403);
     const [wallet,campaigns] = await Promise.all([
       db.prepare(`SELECT available_units,reserved_units FROM marketplace_wallets WHERE advertiser_telegram_id=?`).bind(user.id).first(),
-      db.prepare(`SELECT id,campaign_type,title,description,telegram_url,duration_seconds,reward_units,max_completions,budget_units,status,review_note,created_at,updated_at FROM marketplace_campaigns WHERE advertiser_telegram_id=? ORDER BY created_at DESC LIMIT 100`).bind(user.id).all()
+      db.prepare(`SELECT id,campaign_type,title,description,telegram_url,duration_seconds,reward_units,max_completions,budget_units,disclosure_accepted,status,review_note,created_at,updated_at FROM marketplace_campaigns WHERE advertiser_telegram_id=? ORDER BY created_at DESC LIMIT 100`).bind(user.id).all()
     ]);
     return jsonResponse({ ok:true,registered:true,advertiser,wallet:wallet||{available_units:0,reserved_units:0},campaigns:campaigns.results||[],pricing:{advertiser_cost_units:MARKETPLACE_TOTAL_COST_UNITS,user_reward_units:MARKETPLACE_USER_REWARD_UNITS,completions_per_usd:500},deposits_enabled:false });
   } catch (error) { return jsonResponse({ok:false,error:error.message||"Unable to load marketplace dashboard."},400); }
@@ -2614,6 +2618,42 @@ async function handleMarketplaceCampaignCreate(request, env) {
     }
     return jsonResponse({ok:true,campaign_id:id,status:"DRAFT",pricing:{max_completions:maxCompletions,user_reward_per_completion_units:MARKETPLACE_USER_REWARD_UNITS,advertiser_cost_per_completion_units:MARKETPLACE_TOTAL_COST_UNITS,total_required_budget_units:budgetUnits},message:"Campaign draft created. It cannot be submitted for review until the advertiser wallet is funded."},201);
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create campaign."},400); }
+}
+
+async function handleMarketplaceCampaignUpdate(request, env) {
+  try {
+    const { body, user, db } = await marketplaceAuthenticate(request, env);
+    const campaignId = String(body.campaign_id || "");
+    if (!/^mc_[0-9a-f-]{36}$/i.test(campaignId)) return jsonResponse({ok:false,error:"Invalid campaign ID."},400);
+    const campaign = await db.prepare(`SELECT id,campaign_type,status FROM marketplace_campaigns WHERE id=? AND advertiser_telegram_id=?`).bind(campaignId,user.id).first();
+    if (!campaign || campaign.status !== "DRAFT") return jsonResponse({ok:false,error:"Only your own campaigns that are still in DRAFT status can be edited."},409);
+    const advertiser = await db.prepare(`SELECT status FROM marketplace_advertisers WHERE telegram_id=?`).bind(user.id).first();
+    if (!advertiser || advertiser.status !== "ACTIVE") return jsonResponse({ok:false,error:"An active advertiser account is required to edit a draft."},403);
+    const type = String(body.campaign_type || "").toUpperCase();
+    if (! ["BOT","MINI_APP","CHANNEL","GROUP"].includes(type)) throw new Error("Choose BOT, MINI_APP, CHANNEL or GROUP.");
+    const title = marketplaceSafeText(body.title,100,"Campaign title");
+    const description = marketplaceSafeText(body.description,2000,"Campaign description");
+    const telegramUrl = marketplaceTelegramUrl(body.telegram_url);
+    const maxCompletions = Number(body.max_completions);
+    if (!Number.isSafeInteger(maxCompletions) || maxCompletions < 100 || maxCompletions > 100000) throw new Error("A campaign must include at least 100 completions (maximum 100,000).");
+    const timed = type === "BOT" || type === "MINI_APP";
+    const duration = timed ? Number(body.duration_seconds) : null;
+    const disclosureAccepted = timed && body.disclosure_accepted === true;
+    if (timed && (!Number.isInteger(duration) || duration < 30 || duration > 300)) throw new Error("Bot and Mini App task duration must be between 30 seconds and 5 minutes.");
+    if (timed && !disclosureAccepted) throw new Error("You must accept the time-based verification limitation before saving this draft.");
+    const budgetUnits = maxCompletions * MARKETPLACE_TOTAL_COST_UNITS;
+    if (!Number.isSafeInteger(budgetUnits)) throw new Error("Campaign budget is too large.");
+    const now = unixTime();
+    const update = await db.prepare(`UPDATE marketplace_campaigns SET campaign_type=?,title=?,description=?,telegram_url=?,duration_seconds=?,max_completions=?,budget_units=?,disclosure_accepted=?,updated_at=? WHERE id=? AND advertiser_telegram_id=? AND status='DRAFT'`).bind(type,title,description,telegramUrl,duration,maxCompletions,budgetUnits,disclosureAccepted?1:0,now,campaignId,user.id).run();
+    if (!update.meta || update.meta.changes !== 1) return jsonResponse({ok:false,error:"Draft could not be updated. Refresh and try again."},409);
+    if (type === "CHANNEL" || type === "GROUP") {
+      const match = telegramUrl.match(/^https:\/\/(?:www\.)?(?:t\.me|telegram\.me)\/([^/?#]+)/i);
+      await db.prepare(`INSERT INTO marketplace_membership_targets (campaign_id,target_username,bot_status) VALUES (?,?, 'NOT_CHECKED') ON CONFLICT(campaign_id) DO UPDATE SET target_username=excluded.target_username,telegram_chat_id=NULL,bot_status='NOT_CHECKED',bot_can_restrict_members=NULL,last_error=NULL,verified_at=NULL,last_checked_at=NULL`).bind(campaignId,match?match[1]:null).run();
+    } else {
+      await db.prepare(`DELETE FROM marketplace_membership_targets WHERE campaign_id=?`).bind(campaignId).run();
+    }
+    return jsonResponse({ok:true,campaign_id:campaignId,status:"DRAFT",budget_units:budgetUnits,message:"Campaign draft updated. It remains unpublished."});
+  } catch (error) { return jsonResponse({ok:false,error:error.message||"Unable to update campaign draft."},400); }
 }
 
 async function handleMarketplaceCampaignSubmit(request, env) {
