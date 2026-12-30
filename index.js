@@ -2510,6 +2510,8 @@ async function handleAdminTasqoSettlement(request, env) {
 const MARKETPLACE_USER_REWARD_UNITS = 100000;
 const MARKETPLACE_TOTAL_COST_UNITS = 200000;
 const MARKETPLACE_COMMISSION_BPS = 5000;
+// BOT/MINI_APP duration surcharge: 0.01 USDT per second above the 30-second minimum, once per campaign.
+const MARKETPLACE_DURATION_SURCHARGE_PER_SECOND_UNITS = 1000000;
 
 async function marketplaceAuthenticate(request, env) {
   // Staging-safe marketplace authentication: verify Telegram initData first,
@@ -2603,7 +2605,8 @@ async function handleMarketplaceCampaignCreate(request, env) {
     const disclosureAccepted = type === "BOT" || type === "MINI_APP" ? body.disclosure_accepted === true : false;
     if (duration !== null && (!Number.isInteger(duration) || duration < 30 || duration > 300)) throw new Error("Bot and Mini App task duration must be between 30 seconds and 5 minutes.");
     if (duration !== null && !disclosureAccepted) throw new Error("You must accept the time-based verification limitation before creating this campaign.");
-    const budgetUnits = maxCompletions * MARKETPLACE_TOTAL_COST_UNITS;
+    const durationSurchargeUnits = duration === null ? 0 : (duration - 30) * MARKETPLACE_DURATION_SURCHARGE_PER_SECOND_UNITS;
+    const budgetUnits = maxCompletions * MARKETPLACE_TOTAL_COST_UNITS + durationSurchargeUnits;
     if (!Number.isSafeInteger(budgetUnits)) throw new Error("Campaign budget is too large.");
     const now = unixTime();
     const id = randomId("mc");
@@ -2616,7 +2619,7 @@ async function handleMarketplaceCampaignCreate(request, env) {
       const m = telegramUrl.match(/^https:\/\/(?:www\.)?(?:t\.me|telegram\.me)\/([^/?#]+)/i);
       await db.prepare(`INSERT INTO marketplace_membership_targets (campaign_id,target_username,bot_status) VALUES (?,?,'NOT_CHECKED')`).bind(id,m?m[1]:null).run();
     }
-    return jsonResponse({ok:true,campaign_id:id,status:"DRAFT",pricing:{max_completions:maxCompletions,user_reward_per_completion_units:MARKETPLACE_USER_REWARD_UNITS,advertiser_cost_per_completion_units:MARKETPLACE_TOTAL_COST_UNITS,total_required_budget_units:budgetUnits},message:"Campaign draft created. It cannot be submitted for review until the advertiser wallet is funded."},201);
+    return jsonResponse({ok:true,campaign_id:id,status:"DRAFT",pricing:{max_completions:maxCompletions,user_reward_per_completion_units:MARKETPLACE_USER_REWARD_UNITS,advertiser_cost_per_completion_units:MARKETPLACE_TOTAL_COST_UNITS,duration_surcharge_units:durationSurchargeUnits,total_required_budget_units:budgetUnits},message:"Campaign draft created. It cannot be submitted for review until the advertiser wallet is funded."},201);
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create campaign."},400); }
 }
 
@@ -2641,7 +2644,8 @@ async function handleMarketplaceCampaignUpdate(request, env) {
     const disclosureAccepted = timed && body.disclosure_accepted === true;
     if (timed && (!Number.isInteger(duration) || duration < 30 || duration > 300)) throw new Error("Bot and Mini App task duration must be between 30 seconds and 5 minutes.");
     if (timed && !disclosureAccepted) throw new Error("You must accept the time-based verification limitation before saving this draft.");
-    const budgetUnits = maxCompletions * MARKETPLACE_TOTAL_COST_UNITS;
+    const durationSurchargeUnits = duration === null ? 0 : (duration - 30) * MARKETPLACE_DURATION_SURCHARGE_PER_SECOND_UNITS;
+    const budgetUnits = maxCompletions * MARKETPLACE_TOTAL_COST_UNITS + durationSurchargeUnits;
     if (!Number.isSafeInteger(budgetUnits)) throw new Error("Campaign budget is too large.");
     const now = unixTime();
     const update = await db.prepare(`UPDATE marketplace_campaigns SET campaign_type=?,title=?,description=?,telegram_url=?,duration_seconds=?,max_completions=?,budget_units=?,disclosure_accepted=?,updated_at=? WHERE id=? AND advertiser_telegram_id=? AND status='DRAFT'`).bind(type,title,description,telegramUrl,duration,maxCompletions,budgetUnits,disclosureAccepted?1:0,now,campaignId,user.id).run();
@@ -2652,7 +2656,7 @@ async function handleMarketplaceCampaignUpdate(request, env) {
     } else {
       await db.prepare(`DELETE FROM marketplace_membership_targets WHERE campaign_id=?`).bind(campaignId).run();
     }
-    return jsonResponse({ok:true,campaign_id:campaignId,status:"DRAFT",budget_units:budgetUnits,message:"Campaign draft updated. It remains unpublished."});
+    return jsonResponse({ok:true,campaign_id:campaignId,status:"DRAFT",budget_units:budgetUnits,duration_surcharge_units:durationSurchargeUnits,message:"Campaign draft updated. It remains unpublished."});
   } catch (error) { return jsonResponse({ok:false,error:error.message||"Unable to update campaign draft."},400); }
 }
 
