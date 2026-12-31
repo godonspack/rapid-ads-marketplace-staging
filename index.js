@@ -2622,10 +2622,28 @@ async function handleMarketplaceDepositDraft(request, env) {
     const advertiser = await db.prepare(`SELECT status FROM marketplace_advertisers WHERE telegram_id=?`).bind(user.id).first();
     if (!advertiser || advertiser.status !== "ACTIVE") return jsonResponse({ok:false,error:"Open an active advertiser account before creating a test draft."},403);
     const units = marketplaceAmountToUnits(body.amount);
+    const clientKey = String(body.idempotency_key || "").trim();
+    if (!/^[A-Za-z0-9_-]{16,100}$/.test(clientKey)) return jsonResponse({ok:false,error:"A valid idempotency key is required. Please retry the draft request."},400);
+    const idempotencyKey = `faucetpay-test-draft:${user.id}:${clientKey}`;
+    const existing = await db.prepare(`SELECT id,amount_units,status FROM marketplace_deposits WHERE idempotency_key=? AND advertiser_telegram_id=?`).bind(idempotencyKey,user.id).first();
+    if (existing) {
+      if (Number(existing.amount_units) !== units) return jsonResponse({ok:false,error:"This request key was already used with a different amount. Start a new draft request."},409);
+      return jsonResponse({ok:true,test_mode:true,checkout_created:false,reused:true,deposit_id:existing.id,status:existing.status,amount:marketplaceUnitsToAmount(existing.amount_units),message:"Existing test deposit draft returned. No payment was initiated and no wallet funds were credited."});
+    }
     const id = randomId("mdtest");
     const now = unixTime();
-    await db.prepare(`INSERT INTO marketplace_deposits (id,advertiser_telegram_id,provider,amount_units,status,idempotency_key,provider_payload_json,created_at,updated_at) VALUES (?,?,'FAUCETPAY',?,'CREATED',?,?,?,?)`).bind(id,user.id,units,`faucetpay-test-draft:${id}`,JSON.stringify({test_mode:true,checkout_created:false,note:"Test draft only. No FaucetPay checkout or payment was initiated."}),now,now).run();
-    return jsonResponse({ok:true,test_mode:true,checkout_created:false,deposit_id:id,status:"CREATED",amount:marketplaceUnitsToAmount(units),message:"Test deposit draft created. No payment was initiated and no wallet funds were credited."});
+    try {
+      await db.prepare(`INSERT INTO marketplace_deposits (id,advertiser_telegram_id,provider,amount_units,status,idempotency_key,provider_payload_json,created_at,updated_at) VALUES (?,?,'FAUCETPAY',?,'CREATED',?,?,?,?)`).bind(id,user.id,units,idempotencyKey,JSON.stringify({test_mode:true,checkout_created:false,note:"Test draft only. No FaucetPay checkout or payment was initiated."}),now,now).run();
+      return jsonResponse({ok:true,test_mode:true,checkout_created:false,reused:false,deposit_id:id,status:"CREATED",amount:marketplaceUnitsToAmount(units),message:"Test deposit draft created. No payment was initiated and no wallet funds were credited."});
+    } catch (insertError) {
+      // A concurrent request with the same key may win the unique-index race.
+      const raced = await db.prepare(`SELECT id,amount_units,status FROM marketplace_deposits WHERE idempotency_key=? AND advertiser_telegram_id=?`).bind(idempotencyKey,user.id).first();
+      if (raced) {
+        if (Number(raced.amount_units) !== units) return jsonResponse({ok:false,error:"This request key was already used with a different amount. Start a new draft request."},409);
+        return jsonResponse({ok:true,test_mode:true,checkout_created:false,reused:true,deposit_id:raced.id,status:raced.status,amount:marketplaceUnitsToAmount(raced.amount_units),message:"Existing test deposit draft returned. No payment was initiated and no wallet funds were credited."});
+      }
+      throw insertError;
+    }
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create test deposit draft."},400); }
 }
 
