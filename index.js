@@ -250,6 +250,10 @@ export default {
         return await handleMarketplaceDepositCreate(request, env);
       }
 
+      if (path === "/marketplace/deposit-draft" && request.method === "POST") {
+        return await handleMarketplaceDepositDraft(request, env);
+      }
+
       if (path === "/faucetpay-merchant-callback" && request.method === "POST") {
         return await handleFaucetPayMerchantCallback(request, env);
       }
@@ -2595,7 +2599,7 @@ async function handleMarketplaceDashboard(request, env) {
       db.prepare(`SELECT id,campaign_type,title,description,telegram_url,duration_seconds,reward_units,max_completions,budget_units,disclosure_accepted,status,review_note,created_at,updated_at FROM marketplace_campaigns WHERE advertiser_telegram_id=? ORDER BY created_at DESC LIMIT 100`).bind(user.id).all()
     ]);
     const deposits = await db.prepare(`SELECT id,amount_units,status,created_at,updated_at,confirmed_at FROM marketplace_deposits WHERE advertiser_telegram_id=? ORDER BY created_at DESC LIMIT 20`).bind(user.id).all();
-    return jsonResponse({ ok:true,registered:true,advertiser,wallet:wallet||{available_units:0,reserved_units:0},campaigns:campaigns.results||[],deposits:deposits.results||[],pricing:{advertiser_cost_units:MARKETPLACE_TOTAL_COST_UNITS,user_reward_units:MARKETPLACE_USER_REWARD_UNITS,completions_per_usd:500},deposits_enabled:env.FAUCETPAY_MERCHANT_ENABLED === "true" });
+    return jsonResponse({ ok:true,registered:true,advertiser,wallet:wallet||{available_units:0,reserved_units:0},campaigns:campaigns.results||[],deposits:deposits.results||[],pricing:{advertiser_cost_units:MARKETPLACE_TOTAL_COST_UNITS,user_reward_units:MARKETPLACE_USER_REWARD_UNITS,completions_per_usd:500},deposits_enabled:env.FAUCETPAY_MERCHANT_ENABLED === "true",deposit_test_mode:env.FAUCETPAY_MERCHANT_TEST_MODE === "true" });
   } catch (error) { return jsonResponse({ok:false,error:error.message||"Unable to load marketplace dashboard."},400); }
 }
 
@@ -2611,6 +2615,20 @@ function marketplaceUnitsToAmount(units) {
   const n = Number(units);
   return `${Math.floor(n / 100000000)}.${String(n % 100000000).padStart(8,"0")}`;
 }
+async function handleMarketplaceDepositDraft(request, env) {
+  try {
+    if (env.FAUCETPAY_MERCHANT_TEST_MODE !== "true") return jsonResponse({ok:false,error:"Test deposit drafts are disabled."},403);
+    const {body,user,db} = await marketplaceAuthenticate(request,env);
+    const advertiser = await db.prepare(`SELECT status FROM marketplace_advertisers WHERE telegram_id=?`).bind(user.id).first();
+    if (!advertiser || advertiser.status !== "ACTIVE") return jsonResponse({ok:false,error:"Open an active advertiser account before creating a test draft."},403);
+    const units = marketplaceAmountToUnits(body.amount);
+    const id = randomId("mdtest");
+    const now = unixTime();
+    await db.prepare(`INSERT INTO marketplace_deposits (id,advertiser_telegram_id,provider,amount_units,status,idempotency_key,provider_payload_json,created_at,updated_at) VALUES (?,?,'FAUCETPAY',?,'CREATED',?,?,?,?)`).bind(id,user.id,units,`faucetpay-test-draft:${id}`,JSON.stringify({test_mode:true,checkout_created:false,note:"Test draft only. No FaucetPay checkout or payment was initiated."}),now,now).run();
+    return jsonResponse({ok:true,test_mode:true,checkout_created:false,deposit_id:id,status:"CREATED",amount:marketplaceUnitsToAmount(units),message:"Test deposit draft created. No payment was initiated and no wallet funds were credited."});
+  } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create test deposit draft."},400); }
+}
+
 async function handleMarketplaceDepositCreate(request, env) {
   try {
     if (env.FAUCETPAY_MERCHANT_ENABLED !== "true") return jsonResponse({ok:false,error:"Deposits are temporarily disabled while staging verification is in progress."},403);
