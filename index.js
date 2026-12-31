@@ -270,6 +270,10 @@ export default {
         return await handleMarketplaceCampaignSubmit(request, env);
       }
 
+      if (path === "/admin/marketplace-atomic-credit-test" && request.method === "POST") {
+        return await handleAdminMarketplaceAtomicCreditTest(request, env);
+      }
+
       if (path === "/admin/marketplace-campaigns" && request.method === "POST") {
         return await handleAdminMarketplaceCampaigns(request, env);
       }
@@ -2840,6 +2844,121 @@ async function marketplaceAuthenticateAdmin(request,env) {
   `).bind(admin.id, now, now).run();
   await verifyDeviceBinding(db,admin.id,body.installation_id);
   return {body,admin,db};
+}
+
+// ADMIN: ISOLATED D1 ATOMIC-CREDIT TEST HARNESS
+// Uses dedicated synthetic tables only. It never reads or writes live marketplace
+// deposits, advertiser wallets, or the production marketplace ledger.
+async function handleAdminMarketplaceAtomicCreditTest(request, env) {
+  try {
+    if (env.FAUCETPAY_MERCHANT_TEST_MODE !== "true") {
+      return jsonResponse({ ok:false, error:"Atomic-credit tests require FAUCETPAY_MERCHANT_TEST_MODE=true." },403);
+    }
+    if (env.FAUCETPAY_MERCHANT_ENABLED === "true") {
+      return jsonResponse({ ok:false, error:"Atomic-credit tests are disabled while merchant deposits are enabled." },403);
+    }
+    const { db } = await marketplaceAuthenticateAdmin(request, env);
+    const runId = randomId("atomic_test");
+    const amount = 100000000;
+    const now = unixTime();
+    const results = [];
+    const record = (name, passed, detail) => results.push({ test:name, result:passed?"PASS":"FAIL", detail });
+
+    await db.batch([
+      db.prepare(`CREATE TABLE IF NOT EXISTS marketplace_atomic_test_deposits (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, status TEXT NOT NULL,
+        provider_reference TEXT NOT NULL, amount_units INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      )`),
+      db.prepare(`CREATE TABLE IF NOT EXISTS marketplace_atomic_test_wallets (
+        run_id TEXT NOT NULL, owner_id TEXT NOT NULL, available_units INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL, PRIMARY KEY(run_id,owner_id)
+      )`),
+      db.prepare(`CREATE TABLE IF NOT EXISTS marketplace_atomic_test_ledger (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+        amount_units INTEGER NOT NULL, reference_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL
+      )`)
+    ]);
+
+    const insertDeposit = async (suffix, status="CONFIRMED") => {
+      const id = `${runId}_${suffix}`;
+      const ref = `synthetic_${runId}_${suffix}`;
+      await db.prepare(`INSERT INTO marketplace_atomic_test_deposits (id,run_id,status,provider_reference,amount_units,updated_at) VALUES (?,?,?,?,?,?)`)
+        .bind(id,runId,status,ref,amount,now).run();
+      return { id, ref, key:`atomic-test:${runId}:${suffix}` };
+    };
+    const seedWallet = async (owner) => db.prepare(`INSERT INTO marketplace_atomic_test_wallets (run_id,owner_id,available_units,updated_at) VALUES (?,?,0,?)`).bind(runId,owner,now).run();
+    const creditBatch = async (d, owner) => db.batch([
+      db.prepare(`UPDATE marketplace_atomic_test_deposits SET status='CREDITED',updated_at=? WHERE id=? AND run_id=? AND status='CONFIRMED' AND provider_reference=?`).bind(now,d.id,runId,d.ref),
+      db.prepare(`UPDATE marketplace_atomic_test_wallets SET available_units=available_units+?,updated_at=? WHERE run_id=? AND owner_id=? AND changes()=1`).bind(amount,now,runId,owner),
+      db.prepare(`INSERT INTO marketplace_atomic_test_ledger (id,run_id,owner_id,amount_units,reference_id,idempotency_key,created_at) SELECT ?,?,?,?,?,?,? WHERE changes()=1`).bind(randomId("atl"),runId,owner,amount,d.id,d.key,now),
+      db.prepare(`SELECT CASE WHEN changes()=1 THEN 1 ELSE json('atomic_test_credit_failed') END AS atomicity_check`)
+    ]);
+    const snapshot = async (d, owner) => {
+      const [deposit,wallet,ledger] = await Promise.all([
+        db.prepare(`SELECT status FROM marketplace_atomic_test_deposits WHERE id=? AND run_id=?`).bind(d.id,runId).first(),
+        db.prepare(`SELECT available_units FROM marketplace_atomic_test_wallets WHERE run_id=? AND owner_id=?`).bind(runId,owner).first(),
+        db.prepare(`SELECT COUNT(*) AS n FROM marketplace_atomic_test_ledger WHERE run_id=? AND reference_id=?`).bind(runId,d.id).first()
+      ]);
+      return { status:deposit?.status||null, balance:Number(wallet?.available_units||0), ledgerCount:Number(ledger?.n||0) };
+    };
+    const expectRollback = async (d, owner) => {
+      const state = await snapshot(d,owner);
+      return state.status === "CONFIRMED" && state.balance === 0 && state.ledgerCount === 0;
+    };
+
+    try {
+      // 1. Normal successful credit.
+      {
+        const d=await insertDeposit("success"); const owner=`${runId}_success`; await seedWallet(owner);
+        const batch=await creditBatch(d,owner); const state=await snapshot(d,owner);
+        record("successful_credit", Number(batch?.[0]?.meta?.changes||0)===1 && Number(batch?.[1]?.meta?.changes||0)===1 && Number(batch?.[2]?.meta?.changes||0)===1 && state.status==="CREDITED" && state.balance===amount && state.ledgerCount===1, state);
+      }
+      // 2. Missing synthetic wallet forces the guarded wallet update to no-op.
+      {
+        const d=await insertDeposit("wallet_failure"); const owner=`${runId}_missing_wallet`;
+        let threw=false; try { await creditBatch(d,owner); } catch { threw=true; }
+        const state=await snapshot(d,owner);
+        record("wallet_failure_rolls_back", threw && await expectRollback(d,owner), state);
+      }
+      // 3. Pre-existing synthetic idempotency key forces the ledger insert to fail.
+      {
+        const d=await insertDeposit("ledger_failure"); const owner=`${runId}_ledger_failure`; await seedWallet(owner);
+        await db.prepare(`INSERT INTO marketplace_atomic_test_ledger (id,run_id,owner_id,amount_units,reference_id,idempotency_key,created_at) VALUES (?,?,?,?,?,?,?)`)
+          .bind(randomId("atl_seed"),runId,owner,0,"seed",d.key,now).run();
+        let threw=false; try { await creditBatch(d,owner); } catch { threw=true; }
+        const state=await snapshot(d,owner);
+        record("ledger_failure_rolls_back", threw && state.status==="CONFIRMED" && state.balance===0 && state.ledgerCount===0, state);
+      }
+      // 4. A repeated attempt must not add a second credit or ledger row.
+      {
+        const d=await insertDeposit("duplicate"); const owner=`${runId}_duplicate`; await seedWallet(owner);
+        await creditBatch(d,owner); let secondThrew=false; try { await creditBatch(d,owner); } catch { secondThrew=true; }
+        const state=await snapshot(d,owner);
+        record("duplicate_credit_blocked", secondThrew && state.status==="CREDITED" && state.balance===amount && state.ledgerCount===1, state);
+      }
+      // 5. Competing batches race on one synthetic confirmed deposit.
+      {
+        const d=await insertDeposit("concurrent"); const owner=`${runId}_concurrent`; await seedWallet(owner);
+        const attempts=await Promise.allSettled([creditBatch(d,owner),creditBatch(d,owner)]);
+        const state=await snapshot(d,owner);
+        const fulfilled=attempts.filter(x=>x.status==="fulfilled").length;
+        record("concurrent_credit_single_winner", fulfilled===1 && state.status==="CREDITED" && state.balance===amount && state.ledgerCount===1, { fulfilled_batches:fulfilled, rejected_batches:attempts.length-fulfilled, ...state });
+      }
+    } finally {
+      // Remove only rows created by this invocation; table definitions remain reusable.
+      await db.batch([
+        db.prepare(`DELETE FROM marketplace_atomic_test_ledger WHERE run_id=?`).bind(runId),
+        db.prepare(`DELETE FROM marketplace_atomic_test_wallets WHERE run_id=?`).bind(runId),
+        db.prepare(`DELETE FROM marketplace_atomic_test_deposits WHERE run_id=?`).bind(runId)
+      ]);
+    }
+    const passed=results.filter(x=>x.result==="PASS").length;
+    return jsonResponse({ok:passed===5, test_mode:true, isolated_tables_only:true, faucetpay_contacted:false, live_marketplace_tables_touched:false, passed, total:5, results, note:"Synthetic D1 test records were removed. Dedicated test table definitions remain."},passed===5?200:500);
+  } catch(error) {
+    console.error("Marketplace atomic-credit test failed:",error?.message||"unknown error");
+    return jsonResponse({ok:false,error:error.message||"Atomic-credit test failed."},error instanceof DeviceAdminError?403:500);
+  }
 }
 
 async function handleAdminMarketplaceCampaigns(request,env) {
