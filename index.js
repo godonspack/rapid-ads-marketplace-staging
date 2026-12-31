@@ -2712,12 +2712,19 @@ async function handleFaucetPayMerchantCallback(request,env) {
     const results = await db.batch([
       db.prepare(`UPDATE marketplace_deposits SET status='CREDITED',updated_at=? WHERE id=? AND status='CONFIRMED' AND provider_reference=?`).bind(now,depositId,deposit.provider_reference),
       db.prepare(`UPDATE marketplace_wallets SET available_units=available_units+?,updated_at=? WHERE advertiser_telegram_id=? AND changes()=1`).bind(creditUnits,now,deposit.advertiser_telegram_id),
-      db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'AVAILABLE',?,'DEPOSIT',?,?,?,? WHERE changes()=1`).bind(randomId("ml"),deposit.advertiser_telegram_id,creditUnits,depositId,`faucetpay-deposit:${deposit.provider_reference}`,`FaucetPay deposit ${deposit.provider_reference}`,now)
+      db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'AVAILABLE',?,'DEPOSIT',?,?,?,? WHERE changes()=1`).bind(randomId("ml"),deposit.advertiser_telegram_id,creditUnits,depositId,`faucetpay-deposit:${deposit.provider_reference}`,`FaucetPay deposit ${deposit.provider_reference}`,now),
+      // Assert that the ledger insert affected exactly one row. If any earlier
+      // guarded statement was a no-op, this deliberately raises a SQLite error;
+      // D1 rolls back the entire batch, including the CREDITED status update.
+      db.prepare(`SELECT CASE WHEN changes()=1 THEN 1 ELSE json('atomic_wallet_credit_failed') END AS atomicity_check`)
     ]);
     const changed = results?.[0]?.meta?.changes || 0;
-    if (changed !== 1) {
-      const latest = await db.prepare(`SELECT status FROM marketplace_deposits WHERE id=?`).bind(depositId).first();
-      if (latest?.status !== "CREDITED") return fail("Wallet credit could not be completed",503);
+    const walletChanged = results?.[1]?.meta?.changes || 0;
+    const ledgerChanged = results?.[2]?.meta?.changes || 0;
+    if (changed !== 1 || walletChanged !== 1 || ledgerChanged !== 1) {
+      // Defensive check: the final SQL assertion should already have caused
+      // the D1 batch to roll back if any of these statements did not succeed.
+      throw new Error("Atomic FaucetPay wallet credit did not affect exactly one row per operation.");
     }
     return new Response("OK",{status:200});
   } catch(error) {
