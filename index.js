@@ -2677,7 +2677,8 @@ async function handleMarketplaceDepositCreate(request, env) {
     const now = unixTime();
     await db.prepare(`INSERT INTO marketplace_deposits (id,advertiser_telegram_id,provider,amount_units,status,idempotency_key,created_at,updated_at) VALUES (?,?,'FAUCETPAY',?,'PENDING',?,?,?)`).bind(id,user.id,units,`faucetpay-deposit:${id}`,now,now).run();
     const base = String(env.MARKETPLACE_FRONTEND_URL || "https://rapid-ads-marketplace-staging-frontend.pages.dev/");
-    return jsonResponse({ok:true,deposit_id:id,checkout:{action:"https://faucetpay.io/merchant/webscr",method:"POST",fields:{merchant_username:"godonspack",item_description:"Rapid Ads Marketplace wallet deposit",amount1:marketplaceUnitsToAmount(units),currency1:"USDT",currency2:"USDT",custom:id,success_url:base+"?marketplace_deposit=success",cancel_url:base+"?marketplace_deposit=cancel"}}});
+    const callbackUrl = new URL("/faucetpay-merchant-callback", request.url).toString();
+    return jsonResponse({ok:true,deposit_id:id,checkout:{action:"https://faucetpay.io/merchant/webscr",method:"POST",fields:{merchant_username:"godonspack",item_description:"Rapid Ads Marketplace wallet deposit",amount1:marketplaceUnitsToAmount(units),currency1:"USDT",currency2:"USDT",custom:id,callback_url:callbackUrl,success_url:base+"?marketplace_deposit=success",cancel_url:base+"?marketplace_deposit=cancel"}}});
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create deposit."},400); }
 }
 async function handleFaucetPayMerchantCallback(request,env) {
