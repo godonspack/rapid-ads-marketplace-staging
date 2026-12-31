@@ -2611,6 +2611,17 @@ function marketplaceAmountToUnits(value) {
   if (!Number.isSafeInteger(units) || units < 100000000) throw new Error("Minimum deposit is 1 USDT.");
   return units;
 }
+function marketplacePaymentAmountToUnits(value) {
+  // Provider-reported amounts must be parsed independently of the 1 USDT
+  // minimum imposed on new deposit requests. This allows safe detection of
+  // legitimate partial payments below the minimum without crediting them.
+  const raw = String(value ?? "").trim();
+  if (!/^\d+(?:\.\d{1,8})?$/.test(raw)) throw new Error("Invalid verified payment amount.");
+  const [whole, fraction = ""] = raw.split(".");
+  const units = Number(whole) * 100000000 + Number((fraction + "00000000").slice(0, 8));
+  if (!Number.isSafeInteger(units) || units <= 0) throw new Error("Invalid verified payment amount.");
+  return units;
+}
 function marketplaceUnitsToAmount(units) {
   const n = Number(units);
   return `${Math.floor(n / 100000000)}.${String(n % 100000000).padStart(8,"0")}`;
@@ -2680,7 +2691,7 @@ async function handleFaucetPayMerchantCallback(request,env) {
       if (!verifyResponse.ok) return fail("FaucetPay verification unavailable",502);
       const verified = await verifyResponse.json();
       if (verified.valid !== true || String(verified.merchant_username||"").toLowerCase() !== "godonspack" || String(verified.custom||"") !== depositId || String(verified.currency1||"").toUpperCase() !== "USDT" || String(verified.currency2||"").toUpperCase() !== "USDT" || !String(verified.transaction_id||"")) return fail("Payment verification did not match this deposit",400);
-      const paidUnits = marketplaceAmountToUnits(verified.amount1);
+      const paidUnits = marketplacePaymentAmountToUnits(verified.amount1);
       if (paidUnits < Number(deposit.amount_units)) {
         await db.prepare(`UPDATE marketplace_deposits SET status='PARTIALLY_PAID',provider_payload_json=?,updated_at=? WHERE id=? AND status='PENDING'`).bind(JSON.stringify(verified),unixTime(),depositId).run();
         return new Response("Payment amount is below the requested deposit",{status:200});
@@ -2695,7 +2706,7 @@ async function handleFaucetPayMerchantCallback(request,env) {
     if (deposit?.status === "CREDITED") return new Response("OK",{status:200});
     if (!deposit || deposit.status !== "CONFIRMED" || !deposit.provider_payload_json || !deposit.provider_reference) return fail("Deposit is not ready for crediting",409);
     const verified = JSON.parse(deposit.provider_payload_json);
-    const creditUnits = marketplaceAmountToUnits(verified.amount1);
+    const creditUnits = marketplacePaymentAmountToUnits(verified.amount1);
     const now = unixTime();
     await db.prepare(`INSERT OR IGNORE INTO marketplace_wallets (advertiser_telegram_id,available_units,reserved_units,updated_at) VALUES (?,0,0,?)`).bind(deposit.advertiser_telegram_id,now).run();
     const results = await db.batch([
