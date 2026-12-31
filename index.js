@@ -194,7 +194,8 @@ function isAdsLabExemptRoute(path) {
     // every request is authenticated with the placement HMAC secret.
     path === "/offerwall-postback" ||
     // Tasqo callback is authenticated using the placement HMAC secret.
-    path === "/tasqo-postback";
+    path === "/tasqo-postback" ||
+    path === "/faucetpay-merchant-callback";
 }
 
 
@@ -243,6 +244,14 @@ export default {
 
       if (path === "/marketplace/dashboard" && request.method === "POST") {
         return await handleMarketplaceDashboard(request, env);
+      }
+
+      if (path === "/marketplace/deposit-create" && request.method === "POST") {
+        return await handleMarketplaceDepositCreate(request, env);
+      }
+
+      if (path === "/faucetpay-merchant-callback" && request.method === "POST") {
+        return await handleFaucetPayMerchantCallback(request, env);
       }
 
       if (path === "/marketplace/campaign-create" && request.method === "POST") {
@@ -2585,8 +2594,89 @@ async function handleMarketplaceDashboard(request, env) {
       db.prepare(`SELECT available_units,reserved_units FROM marketplace_wallets WHERE advertiser_telegram_id=?`).bind(user.id).first(),
       db.prepare(`SELECT id,campaign_type,title,description,telegram_url,duration_seconds,reward_units,max_completions,budget_units,disclosure_accepted,status,review_note,created_at,updated_at FROM marketplace_campaigns WHERE advertiser_telegram_id=? ORDER BY created_at DESC LIMIT 100`).bind(user.id).all()
     ]);
-    return jsonResponse({ ok:true,registered:true,advertiser,wallet:wallet||{available_units:0,reserved_units:0},campaigns:campaigns.results||[],pricing:{advertiser_cost_units:MARKETPLACE_TOTAL_COST_UNITS,user_reward_units:MARKETPLACE_USER_REWARD_UNITS,completions_per_usd:500},deposits_enabled:false });
+    const deposits = await db.prepare(`SELECT id,amount_units,status,created_at,updated_at,confirmed_at FROM marketplace_deposits WHERE advertiser_telegram_id=? ORDER BY created_at DESC LIMIT 20`).bind(user.id).all();
+    return jsonResponse({ ok:true,registered:true,advertiser,wallet:wallet||{available_units:0,reserved_units:0},campaigns:campaigns.results||[],deposits:deposits.results||[],pricing:{advertiser_cost_units:MARKETPLACE_TOTAL_COST_UNITS,user_reward_units:MARKETPLACE_USER_REWARD_UNITS,completions_per_usd:500},deposits_enabled:env.FAUCETPAY_MERCHANT_ENABLED === "true" });
   } catch (error) { return jsonResponse({ok:false,error:error.message||"Unable to load marketplace dashboard."},400); }
+}
+
+function marketplaceAmountToUnits(value) {
+  const raw = String(value ?? "").trim();
+  if (!/^\d+(?:\.\d{1,8})?$/.test(raw)) throw new Error("Enter an amount with up to 8 decimal places.");
+  const [whole, fraction = ""] = raw.split(".");
+  const units = Number(whole) * 100000000 + Number((fraction + "00000000").slice(0, 8));
+  if (!Number.isSafeInteger(units) || units < 100000000) throw new Error("Minimum deposit is 1 USDT.");
+  return units;
+}
+function marketplaceUnitsToAmount(units) {
+  const n = Number(units);
+  return `${Math.floor(n / 100000000)}.${String(n % 100000000).padStart(8,"0")}`;
+}
+async function handleMarketplaceDepositCreate(request, env) {
+  try {
+    if (env.FAUCETPAY_MERCHANT_ENABLED !== "true") return jsonResponse({ok:false,error:"Deposits are temporarily disabled while staging verification is in progress."},403);
+    const {body,user,db} = await marketplaceAuthenticate(request,env);
+    const advertiser = await db.prepare(`SELECT status FROM marketplace_advertisers WHERE telegram_id=?`).bind(user.id).first();
+    if (!advertiser || advertiser.status !== "ACTIVE") return jsonResponse({ok:false,error:"Open an active advertiser account before depositing."},403);
+    const units = marketplaceAmountToUnits(body.amount);
+    const id = randomId("md");
+    const now = unixTime();
+    await db.prepare(`INSERT INTO marketplace_deposits (id,advertiser_telegram_id,provider,amount_units,status,idempotency_key,created_at,updated_at) VALUES (?,?,'FAUCETPAY',?,'PENDING',?,?,?)`).bind(id,user.id,units,`faucetpay-deposit:${id}`,now,now).run();
+    const base = String(env.MARKETPLACE_FRONTEND_URL || "https://rapid-ads-marketplace-staging-frontend.pages.dev/");
+    return jsonResponse({ok:true,deposit_id:id,checkout:{action:"https://faucetpay.io/merchant/webscr",method:"POST",fields:{merchant_username:"godonspack",item_description:"Rapid Ads Marketplace wallet deposit",amount1:marketplaceUnitsToAmount(units),currency1:"USDT",currency2:"USDT",custom:id,success_url:base+"?marketplace_deposit=success",cancel_url:base+"?marketplace_deposit=cancel"}}});
+  } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create deposit."},400); }
+}
+async function handleFaucetPayMerchantCallback(request,env) {
+  const fail = (message,status=400) => new Response(message,{status,headers:{"Content-Type":"text/plain; charset=utf-8"}});
+  try {
+    if (request.headers.get("content-type")?.toLowerCase().includes("application/x-www-form-urlencoded") !== true) return fail("Expected form callback",415);
+    const raw = await request.text();
+    if (raw.length > 12000) return fail("Callback too large",413);
+    const form = new URLSearchParams(raw);
+    const token = String(form.get("token")||"");
+    const depositId = String(form.get("custom")||"");
+    if (!/^[a-zA-Z0-9_-]{10,160}$/.test(token) || !/^md_[0-9a-f-]{36}$/i.test(depositId)) return fail("Invalid callback identifiers");
+    const db = getDatabase(env);
+    let deposit = await db.prepare(`SELECT * FROM marketplace_deposits WHERE id=? AND provider='FAUCETPAY'`).bind(depositId).first();
+    if (!deposit) return fail("Unknown deposit",404);
+    if (deposit.status === "CREDITED") return new Response("OK",{status:200});
+    if (deposit.status === "PENDING") {
+      const verifyResponse = await fetch(`https://faucetpay.io/merchant/get-payment/${encodeURIComponent(token)}`,{method:"GET",headers:{"Accept":"application/json"}});
+      if (!verifyResponse.ok) return fail("FaucetPay verification unavailable",502);
+      const verified = await verifyResponse.json();
+      if (verified.valid !== true || String(verified.merchant_username||"").toLowerCase() !== "godonspack" || String(verified.custom||"") !== depositId || String(verified.currency1||"").toUpperCase() !== "USDT" || String(verified.currency2||"").toUpperCase() !== "USDT" || !String(verified.transaction_id||"")) return fail("Payment verification did not match this deposit",400);
+      const paidUnits = marketplaceAmountToUnits(verified.amount1);
+      if (paidUnits < Number(deposit.amount_units)) {
+        await db.prepare(`UPDATE marketplace_deposits SET status='PARTIALLY_PAID',provider_payload_json=?,updated_at=? WHERE id=? AND status='PENDING'`).bind(JSON.stringify(verified),unixTime(),depositId).run();
+        return new Response("Payment amount is below the requested deposit",{status:200});
+      }
+      const saved = await db.prepare(`UPDATE marketplace_deposits SET status='CONFIRMED',provider_reference=?,provider_payload_json=?,confirmed_at=?,updated_at=? WHERE id=? AND status='PENDING'`).bind(String(verified.transaction_id),JSON.stringify(verified),unixTime(),unixTime(),depositId).run();
+      if (!saved.meta || saved.meta.changes !== 1) {
+        deposit = await db.prepare(`SELECT * FROM marketplace_deposits WHERE id=?`).bind(depositId).first();
+        if (!deposit || !["CONFIRMED","CREDITED"].includes(deposit.status)) return fail("Unable to record verified payment",503);
+      }
+    }
+    deposit = await db.prepare(`SELECT * FROM marketplace_deposits WHERE id=? AND provider='FAUCETPAY'`).bind(depositId).first();
+    if (deposit?.status === "CREDITED") return new Response("OK",{status:200});
+    if (!deposit || deposit.status !== "CONFIRMED" || !deposit.provider_payload_json || !deposit.provider_reference) return fail("Deposit is not ready for crediting",409);
+    const verified = JSON.parse(deposit.provider_payload_json);
+    const creditUnits = marketplaceAmountToUnits(verified.amount1);
+    const now = unixTime();
+    await db.prepare(`INSERT OR IGNORE INTO marketplace_wallets (advertiser_telegram_id,available_units,reserved_units,updated_at) VALUES (?,0,0,?)`).bind(deposit.advertiser_telegram_id,now).run();
+    const results = await db.batch([
+      db.prepare(`UPDATE marketplace_deposits SET status='CREDITED',updated_at=? WHERE id=? AND status='CONFIRMED' AND provider_reference=?`).bind(now,depositId,deposit.provider_reference),
+      db.prepare(`UPDATE marketplace_wallets SET available_units=available_units+?,updated_at=? WHERE advertiser_telegram_id=? AND changes()=1`).bind(creditUnits,now,deposit.advertiser_telegram_id),
+      db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'AVAILABLE',?,'DEPOSIT',?,?,?,? WHERE changes()=1`).bind(randomId("ml"),deposit.advertiser_telegram_id,creditUnits,depositId,`faucetpay-deposit:${deposit.provider_reference}`,`FaucetPay deposit ${deposit.provider_reference}`,now)
+    ]);
+    const changed = results?.[0]?.meta?.changes || 0;
+    if (changed !== 1) {
+      const latest = await db.prepare(`SELECT status FROM marketplace_deposits WHERE id=?`).bind(depositId).first();
+      if (latest?.status !== "CREDITED") return fail("Wallet credit could not be completed",503);
+    }
+    return new Response("OK",{status:200});
+  } catch(error) {
+    console.error("FaucetPay Merchant callback failed:",error?.message||"unknown error");
+    return fail("Callback processing failed",503);
+  }
 }
 
 async function handleMarketplaceCampaignCreate(request, env) {
