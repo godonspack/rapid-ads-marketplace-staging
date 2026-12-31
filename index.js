@@ -278,6 +278,10 @@ export default {
         return await handleAdminMarketplaceFaucetPayCallbackTest(request, env);
       }
 
+      if (path === "/admin/marketplace-faucetpay-checkout-preview" && request.method === "POST") {
+        return await handleAdminMarketplaceFaucetPayCheckoutPreview(request, env);
+      }
+
       if (path === "/admin/marketplace-campaigns" && request.method === "POST") {
         return await handleAdminMarketplaceCampaigns(request, env);
       }
@@ -2976,6 +2980,52 @@ async function handleAdminMarketplaceAtomicCreditTest(request, env) {
   }
 }
 
+
+// ADMIN: SAFE FAUCETPAY CHECKOUT PREVIEW
+// Returns the exact checkout form fields without creating a deposit, contacting
+// FaucetPay, or crediting any wallet. Available only in staging test mode while
+// real merchant deposits remain disabled.
+async function handleAdminMarketplaceFaucetPayCheckoutPreview(request,env) {
+  try {
+    if (env.FAUCETPAY_MERCHANT_TEST_MODE !== "true") {
+      return jsonResponse({ok:false,error:"Checkout preview requires FAUCETPAY_MERCHANT_TEST_MODE=true."},403);
+    }
+    if (env.FAUCETPAY_MERCHANT_ENABLED === "true") {
+      return jsonResponse({ok:false,error:"Checkout preview is disabled while merchant deposits are enabled."},403);
+    }
+    const {body}=await marketplaceAuthenticateAdmin(request,env);
+    const units=marketplaceAmountToUnits(body.amount);
+    const base=String(env.MARKETPLACE_FRONTEND_URL || "https://rapid-ads-marketplace-staging-frontend.pages.dev/");
+    const callbackUrl=new URL("/faucetpay-merchant-callback",request.url).toString();
+    return jsonResponse({
+      ok:true,
+      test_mode:true,
+      preview_only:true,
+      deposit_created:false,
+      faucetpay_contacted:false,
+      wallet_credited:false,
+      amount:marketplaceUnitsToAmount(units),
+      checkout:{
+        action:"https://faucetpay.io/merchant/webscr",
+        method:"POST",
+        fields:{
+          merchant_username:"godonspack",
+          item_description:"Rapid Ads Marketplace wallet deposit",
+          amount1:marketplaceUnitsToAmount(units),
+          currency1:"USDT",
+          currency2:"USDT",
+          custom:"PREVIEW_ONLY_NO_DEPOSIT_CREATED",
+          callback_url:callbackUrl,
+          success_url:base+"?marketplace_deposit=success",
+          cancel_url:base+"?marketplace_deposit=cancel"
+        }
+      },
+      note:"Preview only. Do not submit this form. No deposit record or payment session was created."
+    });
+  } catch(error) {
+    return jsonResponse({ok:false,error:error.message||"Unable to create checkout preview."},error instanceof DeviceAdminError?403:400);
+  }
+}
 
 // ADMIN: ISOLATED FAUCETPAY CALLBACK INTEGRATION TEST HARNESS
 // Runs the real shared callback processor with a mocked provider fetch and
