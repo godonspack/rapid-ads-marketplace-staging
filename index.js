@@ -3061,9 +3061,12 @@ async function handleAdminMarketplaceFaucetPayCallbackTest(request,env) {
         record("temporary_provider_and_database_failures_safe",pass,{provider:{response:nr,...ns},database:{response:dr,...ds,preexistingSeedLedger:1}});
       }
     } finally {
+      // Avoid LIKE patterns here: D1/SQLite can reject LIKE patterns as too
+      // complex. The run prefix is matched literally with substr instead.
+      const ownerPrefix = `${runId}_`;
       await db.batch([
-        db.prepare(`DELETE FROM marketplace_callback_test_ledger WHERE owner_id LIKE ?`).bind(`${runId}_%`),
-        db.prepare(`DELETE FROM marketplace_callback_test_wallets WHERE advertiser_telegram_id LIKE ?`).bind(`${runId}_%`),
+        db.prepare(`DELETE FROM marketplace_callback_test_ledger WHERE substr(owner_id,1,?)=?`).bind(ownerPrefix.length,ownerPrefix),
+        db.prepare(`DELETE FROM marketplace_callback_test_wallets WHERE substr(advertiser_telegram_id,1,?)=?`).bind(ownerPrefix.length,ownerPrefix),
         db.prepare(`DELETE FROM marketplace_callback_test_deposits WHERE run_id=?`).bind(runId)
       ]);
     }
