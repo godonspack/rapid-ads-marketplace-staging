@@ -2688,10 +2688,22 @@ async function handleMarketplaceDepositCreate(request, env) {
     const {body,user,db} = await marketplaceAuthenticate(request,env);
     const advertiser = await db.prepare(`SELECT status FROM marketplace_advertisers WHERE telegram_id=?`).bind(user.id).first();
     if (!advertiser || advertiser.status !== "ACTIVE") return jsonResponse({ok:false,error:"Open an active advertiser account before depositing."},403);
+    // Explicit advertiser acceptance is mandatory and independently enforced
+    // by the server; a frontend-only checkbox is not sufficient.
+    if (body.deposit_warning_accepted !== true) {
+      return jsonResponse({ok:false,error:"You must accept the underpayment warning before proceeding. Payments below the expected amount are not credited or refunded and may be permanently lost."},400);
+    }
     const units = marketplaceAmountToUnits(body.amount);
     const id = randomId("md");
     const now = unixTime();
-    await db.prepare(`INSERT INTO marketplace_deposits (id,advertiser_telegram_id,provider,amount_units,status,idempotency_key,created_at,updated_at) VALUES (?,?,'FAUCETPAY',?,'PENDING',?,?,?)`).bind(id,user.id,units,`faucetpay-deposit:${id}`,now,now).run();
+    const acceptanceRecord = {
+      policy: "FAUCETPAY_UNDERPAYMENT_PERMANENT_LOSS_V1",
+      accepted: true,
+      accepted_at: new Date(now * 1000).toISOString(),
+      expected_amount: marketplaceUnitsToAmount(units),
+      currency: "USDT"
+    };
+    await db.prepare(`INSERT INTO marketplace_deposits (id,advertiser_telegram_id,provider,amount_units,status,idempotency_key,provider_payload_json,created_at,updated_at) VALUES (?,?,'FAUCETPAY',?,'PENDING',?,?,?,?)`).bind(id,user.id,units,`faucetpay-deposit:${id}`,JSON.stringify({advertiser_acceptance:acceptanceRecord}),now,now).run();
     return jsonResponse({ok:true,deposit_id:id,checkout:buildFaucetPayMerchantCheckout(request,env,units,id)});
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create deposit."},400); }
 }
