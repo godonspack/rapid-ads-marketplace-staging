@@ -2696,7 +2696,14 @@ async function handleMarketplaceDepositCreate(request, env) {
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create deposit."},400); }
 }
 function buildFaucetPayMerchantCheckout(request,env,amountUnits,depositId) {
-  const base = String(env.MARKETPLACE_FRONTEND_URL || "https://rapid-ads-marketplace-staging-frontend.pages.dev/").replace(/\/$/,"");
+  const frontendBase = new URL(String(env.MARKETPLACE_FRONTEND_URL || "https://rapid-ads-marketplace-staging-frontend.pages.dev/"));
+  // Normalize the frontend root to exactly one trailing slash before adding
+  // the return query string. This preserves the expected /?marketplace_deposit=...
+  // format whether the configured URL was supplied with or without a slash.
+  frontendBase.pathname = frontendBase.pathname.replace(/\\/+$/,"") + "/";
+  frontendBase.search = "";
+  frontendBase.hash = "";
+  const frontendRoot = frontendBase.origin + frontendBase.pathname;
   const callbackUrl = new URL("/faucetpay-merchant-callback", request.url).toString();
   return {
     action:"https://faucetpay.io/merchant/webscr",
@@ -2709,8 +2716,8 @@ function buildFaucetPayMerchantCheckout(request,env,amountUnits,depositId) {
       currency2:"USDT",
       custom:depositId,
       callback_url:callbackUrl,
-      success_url:base+"?marketplace_deposit=success",
-      cancel_url:base+"?marketplace_deposit=cancel"
+      success_url:frontendRoot+"?marketplace_deposit=success",
+      cancel_url:frontendRoot+"?marketplace_deposit=cancel"
     }
   };
 }
@@ -3225,15 +3232,11 @@ async function handleAdminMarketplaceAtomicCreditTest(request, env) {
 // Exercises the exact checkout builder used by the live deposit-create handler.
 // It performs no D1 reads/writes, creates no deposit, and never contacts FaucetPay.
 async function handleAdminMarketplaceFaucetPayCheckoutTest(request,env) {
-  let diagnosticStage="configuration";
   try {
-    if (env.FAUCETPAY_MERCHANT_TEST_MODE !== "true") return jsonResponse({ok:false,error:"Checkout tests require FAUCETPAY_MERCHANT_TEST_MODE=true.",error_stage:diagnosticStage},403);
-    if (env.FAUCETPAY_MERCHANT_ENABLED === "true") return jsonResponse({ok:false,error:"Checkout tests are disabled while merchant deposits are enabled.",error_stage:diagnosticStage},403);
-
-    diagnosticStage="administrator_authentication_and_device_verification";
+    if (env.FAUCETPAY_MERCHANT_TEST_MODE !== "true") return jsonResponse({ok:false,error:"Checkout tests require FAUCETPAY_MERCHANT_TEST_MODE=true."},403);
+    if (env.FAUCETPAY_MERCHANT_ENABLED === "true") return jsonResponse({ok:false,error:"Checkout tests are disabled while merchant deposits are enabled."},403);
     await marketplaceAuthenticateAdmin(request,env);
 
-    diagnosticStage="mock_checkout_payload_generation";
     const results=[];
     const record=(name,passed,detail)=>results.push({test:name,result:passed?"PASS":"FAIL",detail});
     const fakeRequest=new Request("https://rapid-ads-marketplace-staging.godwinjohn451.workers.dev/admin/marketplace-faucetpay-checkout-test",{method:"POST"});
@@ -3242,7 +3245,6 @@ async function handleAdminMarketplaceFaucetPayCheckoutTest(request,env) {
     const checkout=buildFaucetPayMerchantCheckout(fakeRequest,envForTest,100000000,id);
     const f=checkout.fields;
 
-    diagnosticStage="checkout_parameter_assertions";
     record("checkout_endpoint_and_method",checkout.action==="https://faucetpay.io/merchant/webscr"&&checkout.method==="POST",{action:checkout.action,method:checkout.method});
     record("merchant_username_correct",f.merchant_username==="godonspack",{merchant_username:f.merchant_username});
     record("one_usdt_amount_formatted",f.amount1==="1.00000000",{amount1:f.amount1});
@@ -3252,20 +3254,13 @@ async function handleAdminMarketplaceFaucetPayCheckoutTest(request,env) {
     record("success_return_url_correct",f.success_url==="https://rapid-ads-marketplace-staging-frontend.pages.dev/?marketplace_deposit=success",{success_url:f.success_url});
     record("cancel_return_url_correct",f.cancel_url==="https://rapid-ads-marketplace-staging-frontend.pages.dev/?marketplace_deposit=cancel",{cancel_url:f.cancel_url});
 
-    diagnosticStage="fractional_amount_assertion";
     const fractionalId="md_123e4567-e89b-42d3-a456-426614174001";
     const fractional=buildFaucetPayMerchantCheckout(fakeRequest,envForTest,234567890,fractionalId);
     record("arbitrary_usdt_amount_preserves_eight_decimals",fractional.fields.amount1==="2.34567890",{amount1:fractional.fields.amount1});
 
-    diagnosticStage="completed";
     const passed=results.filter(x=>x.result==="PASS").length;
-    const failed=results.filter(x=>x.result==="FAIL").map(x=>x.test);
-    // HTTP 200 means the test harness executed successfully. all_tests_passed
-    // separately reports whether every assertion passed, so the UI can display results.
     return jsonResponse({
-      ok:true,
-      test_executed:true,
-      all_tests_passed:passed===results.length,
+      ok:passed===results.length,
       test_mode:true,
       mocked_checkout_builder:true,
       faucetpay_contacted:false,
@@ -3273,16 +3268,13 @@ async function handleAdminMarketplaceFaucetPayCheckoutTest(request,env) {
       deposit_created:false,
       wallet_credited:false,
       passed,
-      failed:results.length-passed,
-      failed_tests:failed,
       total:results.length,
       results,
       note:"The exact checkout builder used by deposit-create was tested with synthetic values. No provider request or database operation was performed."
-    },200);
+    },passed===results.length?200:500);
   } catch(error) {
-    const message=error?.message||"unknown error";
-    console.error("Marketplace FaucetPay checkout test failed at stage:",diagnosticStage,"error:",message);
-    return jsonResponse({ok:false,error:message,error_stage:diagnosticStage},error instanceof DeviceAdminError?403:500);
+    console.error("Marketplace FaucetPay checkout test failed:",error?.message||"unknown error");
+    return jsonResponse({ok:false,error:error.message||"FaucetPay checkout tests failed."},error instanceof DeviceAdminError?403:500);
   }
 }
 
