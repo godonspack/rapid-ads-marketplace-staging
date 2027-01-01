@@ -282,10 +282,6 @@ export default {
         return await handleAdminMarketplaceCampaigns(request, env);
       }
 
-      if (path === "/admin/marketplace-staging-test-credit" && request.method === "POST") {
-        return await handleAdminMarketplaceStagingTestCredit(request, env);
-      }
-
       if (path === "/admin/marketplace-campaign-review" && request.method === "POST") {
         return await handleAdminMarketplaceCampaignReview(request, env);
       }
@@ -2786,25 +2782,7 @@ async function handleMarketplaceCampaignCreate(request, env) {
       const m = telegramUrl.match(/^https:\/\/(?:www\.)?(?:t\.me|telegram\.me)\/([^/?#]+)/i);
       await db.prepare(`INSERT INTO marketplace_membership_targets (campaign_id,target_username,bot_status) VALUES (?,?,'NOT_CHECKED')`).bind(id,m?m[1]:null).run();
     }
-
-    // If the advertiser already has enough available funds, reserve the full
-    // budget atomically and submit directly to administrator review. Otherwise
-    // leave the campaign as DRAFT without reserving any funds.
-    const wallet = await db.prepare(`SELECT available_units FROM marketplace_wallets WHERE advertiser_telegram_id=?`).bind(user.id).first();
-    let status = "DRAFT";
-    if (wallet && Number(wallet.available_units) >= budgetUnits) {
-      const reserveNow = unixTime();
-      const reserveResults = await db.batch([
-        db.prepare(`UPDATE marketplace_wallets SET available_units=available_units-?,reserved_units=reserved_units+?,updated_at=? WHERE advertiser_telegram_id=? AND available_units>=? AND EXISTS (SELECT 1 FROM marketplace_advertisers WHERE telegram_id=? AND status='ACTIVE')`).bind(budgetUnits,budgetUnits,reserveNow,user.id,budgetUnits,user.id),
-        db.prepare(`INSERT INTO marketplace_campaign_budget (campaign_id,advertiser_telegram_id,reserved_units,spent_units,released_units,updated_at) SELECT ?,?,?,0,0,? WHERE changes()=1`).bind(id,user.id,budgetUnits,reserveNow),
-        db.prepare(`UPDATE marketplace_campaigns SET status='PENDING_REVIEW',updated_at=? WHERE id=? AND status='DRAFT' AND changes()=1`).bind(reserveNow,id),
-        db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'AVAILABLE',?,?,?,?,'Campaign budget reserved',? WHERE changes()=1`).bind(randomId("ml"),user.id,-budgetUnits,"CAMPAIGN",id,`campaign-reserve:${id}`,reserveNow),
-        db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'RESERVED',?,?,?,?,'Campaign budget reserved',? WHERE changes()=1`).bind(randomId("ml"),user.id,budgetUnits,"CAMPAIGN",id,`campaign-reserve-credit:${id}`,reserveNow)
-      ]);
-      if (Number(reserveResults[0]?.meta?.changes || 0) === 1) status = "PENDING_REVIEW";
-    }
-    const submitted = status === "PENDING_REVIEW";
-    return jsonResponse({ok:true,campaign_id:id,status,pricing:{max_completions:maxCompletions,user_reward_per_completion_units:MARKETPLACE_USER_REWARD_UNITS,advertiser_cost_per_completion_units:MARKETPLACE_TOTAL_COST_UNITS,duration_surcharge_units:durationSurchargeUnits,total_required_budget_units:budgetUnits},message:submitted?"Campaign budget reserved. Campaign submitted for administrator review.":"Campaign draft created. It cannot be submitted for review until the advertiser wallet is funded."},201);
+    return jsonResponse({ok:true,campaign_id:id,status:"DRAFT",pricing:{max_completions:maxCompletions,user_reward_per_completion_units:MARKETPLACE_USER_REWARD_UNITS,advertiser_cost_per_completion_units:MARKETPLACE_TOTAL_COST_UNITS,duration_surcharge_units:durationSurchargeUnits,total_required_budget_units:budgetUnits},message:"Campaign draft created. It cannot be submitted for review until the advertiser wallet is funded."},201);
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create campaign."},400); }
 }
 
@@ -2881,39 +2859,6 @@ async function marketplaceAuthenticateAdmin(request,env) {
   `).bind(admin.id, now, now).run();
   await verifyDeviceBinding(db,admin.id,body.installation_id);
   return {body,admin,db};
-}
-
-// ADMIN: STAGING-ONLY SYNTHETIC ADVERTISER WALLET CREDIT
-// Fixed 0.4 USDT, authenticated admin + bound device, staging flag required,
-// merchant deposits must remain disabled, and one-time idempotency per admin.
-async function handleAdminMarketplaceStagingTestCredit(request, env) {
-  try {
-    if (env.MARKETPLACE_ENV !== "staging" || env.MARKETPLACE_STAGING_TEST_CREDIT_ENABLED !== "true") {
-      return jsonResponse({ok:false,error:"Staging test credit is disabled. Enable it only on the staging Worker."},403);
-    }
-    if (env.FAUCETPAY_MERCHANT_ENABLED === "true") {
-      return jsonResponse({ok:false,error:"Staging test credit is disabled while merchant deposits are enabled."},403);
-    }
-    const {admin,db}=await marketplaceAuthenticateAdmin(request,env);
-    const advertiser=await db.prepare(`SELECT status FROM marketplace_advertisers WHERE telegram_id=?`).bind(admin.id).first();
-    if (!advertiser || advertiser.status !== "ACTIVE") {
-      return jsonResponse({ok:false,error:"The authenticated administrator must also have an active advertiser account to receive this staging credit."},403);
-    }
-    const amountUnits=40000000; // exactly 0.4 USDT
-    const idempotencyKey=`marketplace-staging-test-credit:0.4:${admin.id}`;
-    const existing=await db.prepare(`SELECT id FROM marketplace_ledger WHERE idempotency_key=?`).bind(idempotencyKey).first();
-    if (existing) return jsonResponse({ok:false,error:"The one-time 0.4 USDT staging test credit has already been applied to this administrator account."},409);
-    const now=unixTime();
-    const results=await db.batch([
-      db.prepare(`UPDATE marketplace_wallets SET available_units=available_units+?,updated_at=? WHERE advertiser_telegram_id=? AND EXISTS (SELECT 1 FROM marketplace_advertisers WHERE telegram_id=? AND status='ACTIVE') AND NOT EXISTS (SELECT 1 FROM marketplace_ledger WHERE idempotency_key=?)`).bind(amountUnits,now,admin.id,admin.id,idempotencyKey),
-      db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'AVAILABLE',?,'STAGING_TEST_CREDIT',?,?,?,? WHERE changes()=1`).bind(randomId("ml"),admin.id,amountUnits,admin.id,idempotencyKey,"Staging-only synthetic advertiser wallet credit (0.4 USDT)",now),
-      db.prepare(`SELECT available_units,reserved_units FROM marketplace_wallets WHERE advertiser_telegram_id=?`).bind(admin.id)
-    ]);
-    if (Number(results[0]?.meta?.changes || 0) !== 1) return jsonResponse({ok:false,error:"Test credit was not applied. The wallet may be missing or the credit was already used."},409);
-    return jsonResponse({ok:true,credited_units:amountUnits,credited_usdt:"0.40000000",wallet:results[2]?.results?.[0]||null,message:"0.4 USDT staging test credit applied successfully."});
-  } catch(error) {
-    return jsonResponse({ok:false,error:error.message||"Unable to apply staging test credit."},400);
-  }
 }
 
 // ADMIN: ISOLATED D1 ATOMIC-CREDIT TEST HARNESS
@@ -3146,6 +3091,53 @@ async function handleAdminMarketplaceCampaigns(request,env) {
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to load campaigns."},error instanceof DeviceAdminError?403:401); }
 }
 
+async function verifyMarketplaceChannelBotAdmin(env, target) {
+  if (!env.TELEGRAM_BOT_TOKEN) {
+    return { ok: false, status: "ERROR", error: "Telegram bot authentication is not configured." };
+  }
+  const chatId = target?.telegram_chat_id || (target?.target_username ? `@${String(target.target_username).replace(/^@/, "")}` : "");
+  if (!chatId) return { ok: false, status: "ERROR", error: "The campaign's Telegram channel could not be identified. Ask the advertiser to update the channel link." };
+  const telegramCall = async (method, payload) => {
+    let response;
+    try {
+      response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+    } catch (error) {
+      console.error(`Marketplace Telegram ${method} request failed:`, error?.message || "unknown error");
+      throw new Error("Could not contact Telegram to verify the channel. Please try again.");
+    }
+    let result;
+    try { result = await response.json(); }
+    catch { throw new Error("Telegram returned an unreadable response. Please try again."); }
+    if (!response.ok || result?.ok !== true) {
+      const description = String(result?.description || "");
+      if (/chat not found|not enough rights|user not found/i.test(description)) {
+        throw new Error("Rapid Ads bot cannot access this channel. Add @rapidads_bot as a channel administrator, then try again.");
+      }
+      console.error(`Marketplace Telegram ${method} verification failed:`, description || response.status);
+      throw new Error("Telegram could not verify the bot's channel permissions right now. Please try again.");
+    }
+    return result.result;
+  };
+  try {
+    const me = await telegramCall("getMe", {});
+    const chat = await telegramCall("getChat", { chat_id: chatId });
+    const member = await telegramCall("getChatMember", { chat_id: chat.id, user_id: me.id });
+    const isAdmin = member?.status === "administrator" || member?.status === "creator";
+    const canRestrict = member?.status === "creator" || member?.can_restrict_members === true;
+    if (!isAdmin) {
+      return { ok: false, status: "NOT_ADMIN", chatId: String(chat.id), canRestrict: false,
+        error: "Rapid Ads bot is not an administrator of this channel. Add @rapidads_bot as an administrator before approval." };
+    }
+    return { ok: true, status: "ADMIN", chatId: String(chat.id), canRestrict };
+  } catch (error) {
+    return { ok: false, status: "NO_ACCESS", error: error?.message || "Unable to verify Rapid Ads bot access to this channel." };
+  }
+}
+
 async function handleAdminMarketplaceCampaignReview(request,env) {
   try {
     const {body,admin,db}=await marketplaceAuthenticateAdmin(request,env);
@@ -3153,8 +3145,17 @@ async function handleAdminMarketplaceCampaignReview(request,env) {
     const action=String(body.action||"").toUpperCase();
     const note=body.note==null?null:String(body.note).trim().slice(0,500);
     if(!/^mc_[0-9a-f-]{36}$/i.test(id) || !["APPROVE","REJECT"].includes(action)) return jsonResponse({ok:false,error:"Valid campaign ID and APPROVE or REJECT action are required."},400);
-    const campaign=await db.prepare(`SELECT id,status FROM marketplace_campaigns WHERE id=?`).bind(id).first();
+    const campaign=await db.prepare(`SELECT id,status,campaign_type FROM marketplace_campaigns WHERE id=?`).bind(id).first();
     if(!campaign || campaign.status!=="PENDING_REVIEW") return jsonResponse({ok:false,error:"Pending campaign not found."},404);
+    if (action === "APPROVE" && campaign.campaign_type === "CHANNEL") {
+      const target = await db.prepare(`SELECT telegram_chat_id,target_username FROM marketplace_membership_targets WHERE campaign_id=?`).bind(id).first();
+      const verification = await verifyMarketplaceChannelBotAdmin(env, target);
+      const checkedAt = unixTime();
+      await db.prepare(`UPDATE marketplace_membership_targets SET telegram_chat_id=COALESCE(?,telegram_chat_id),bot_status=?,bot_can_restrict_members=?,last_error=?,verified_at=?,last_checked_at=? WHERE campaign_id=?`)
+        .bind(verification.chatId || null, verification.status, verification.ok ? (verification.canRestrict ? 1 : 0) : null,
+          verification.ok ? null : verification.error, verification.ok ? checkedAt : null, checkedAt, id).run();
+      if (!verification.ok) return jsonResponse({ok:false,error:verification.error,bot_status:verification.status,approval_blocked:true},409);
+    }
     const next=action==="APPROVE"?"ACTIVE":"REJECTED";
     const now=unixTime();
     const statements=[
