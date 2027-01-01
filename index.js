@@ -278,6 +278,10 @@ export default {
       if (path === "/marketplace/campaign-delete" && request.method === "POST") return await handleMarketplaceCampaignDelete(request, env);
       if (path === "/marketplace/campaign-add-funds" && request.method === "POST") return await handleMarketplaceCampaignAddFunds(request, env);
 
+      if (path === "/admin/marketplace-deposit-idempotency-test" && request.method === "POST") {
+        return await handleAdminMarketplaceDepositIdempotencyTest(request, env);
+      }
+
       if (path === "/admin/marketplace-atomic-credit-test" && request.method === "POST") {
         return await handleAdminMarketplaceAtomicCreditTest(request, env);
       }
@@ -3000,6 +3004,76 @@ async function marketplaceAuthenticateAdmin(request,env) {
   `).bind(admin.id, now, now).run();
   await verifyDeviceBinding(db,admin.id,body.installation_id);
   return {body,admin,db};
+}
+
+// ADMIN: ISOLATED MARKETPLACE DEPOSIT IDEMPOTENCY TEST
+// Exercises the same lookup/insert/unique-key replay behavior as the live
+// deposit-draft handler, using dedicated test rows only. No live deposits,
+// advertiser wallets, or ledger entries are read or modified.
+async function handleAdminMarketplaceDepositIdempotencyTest(request, env) {
+  try {
+    if (env.FAUCETPAY_MERCHANT_TEST_MODE !== "true") {
+      return jsonResponse({ok:false,error:"Deposit idempotency tests require FAUCETPAY_MERCHANT_TEST_MODE=true."},403);
+    }
+    if (env.FAUCETPAY_MERCHANT_ENABLED === "true") {
+      return jsonResponse({ok:false,error:"Deposit idempotency tests are disabled while live merchant deposits are enabled."},403);
+    }
+    const {db,admin}=await marketplaceAuthenticateAdmin(request,env);
+    const runId=randomId("deposit_idem_test");
+    const table="marketplace_deposit_idempotency_test_records";
+    const results=[];
+    const record=(name,passed,detail)=>results.push({test:name,result:passed?"PASS":"FAIL",detail});
+    await db.prepare(`CREATE TABLE IF NOT EXISTS ${table} (id TEXT PRIMARY KEY,run_id TEXT NOT NULL,advertiser_telegram_id TEXT NOT NULL,amount_units INTEGER NOT NULL,status TEXT NOT NULL,idempotency_key TEXT NOT NULL UNIQUE,created_at INTEGER NOT NULL)`).run();
+
+    async function simulateDraft(clientKey,amountUnits) {
+      const key=`faucetpay-test-draft:${admin.id}:${runId}_${clientKey}`;
+      const existing=await db.prepare(`SELECT id,amount_units,status FROM ${table} WHERE run_id=? AND idempotency_key=?`).bind(runId,key).first();
+      if(existing) {
+        if(Number(existing.amount_units)!==amountUnits) return {conflict:true,id:existing.id,reused:false};
+        return {conflict:false,id:existing.id,reused:true};
+      }
+      const id=randomId("mdtest");
+      try {
+        await db.prepare(`INSERT INTO ${table} (id,run_id,advertiser_telegram_id,amount_units,status,idempotency_key,created_at) VALUES (?,?,?,?,'CREATED',?,?)`).bind(id,runId,admin.id,amountUnits,key,unixTime()).run();
+        return {conflict:false,id,reused:false};
+      } catch(insertError) {
+        const raced=await db.prepare(`SELECT id,amount_units,status FROM ${table} WHERE run_id=? AND idempotency_key=?`).bind(runId,key).first();
+        if(!raced) throw insertError;
+        if(Number(raced.amount_units)!==amountUnits) return {conflict:true,id:raced.id,reused:false};
+        return {conflict:false,id:raced.id,reused:true};
+      }
+    }
+    async function countFor(key) {
+      const row=await db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE run_id=? AND idempotency_key=?`).bind(runId,key).first();
+      return Number(row?.n||0);
+    }
+
+    try {
+      // Same key + same amount must replay the original CREATED record.
+      const first=await simulateDraft("replay",100000000);
+      const replay=await simulateDraft("replay",100000000);
+      const replayCount=await countFor(`faucetpay-test-draft:${admin.id}:${runId}_replay`);
+      record("same_key_same_amount_reuses_original",!first.conflict&&!first.reused&&replay.reused&&first.id===replay.id&&replayCount===1,{first_id:first.id,replay_id:replay.id,row_count:replayCount});
+
+      // Same key + different amount must conflict without inserting a second row.
+      const original=await simulateDraft("conflict",100000000);
+      const conflict=await simulateDraft("conflict",200000000);
+      const conflictCount=await countFor(`faucetpay-test-draft:${admin.id}:${runId}_conflict`);
+      record("same_key_different_amount_rejected",!original.conflict&&conflict.conflict&&original.id===conflict.id&&conflictCount===1,{original_id:original.id,conflict_rejected:conflict.conflict,row_count:conflictCount});
+
+      // Simultaneous requests must converge on one row via the unique key and race recovery.
+      const concurrent=await Promise.all([simulateDraft("concurrent",100000000),simulateDraft("concurrent",100000000)]);
+      const concurrentCount=await countFor(`faucetpay-test-draft:${admin.id}:${runId}_concurrent`);
+      record("concurrent_duplicate_requests_single_record",concurrent.every(x=>!x.conflict)&&concurrent[0].id===concurrent[1].id&&concurrentCount===1,{returned_ids:concurrent.map(x=>x.id),row_count:concurrentCount,reused_flags:concurrent.map(x=>x.reused)});
+    } finally {
+      await db.prepare(`DELETE FROM ${table} WHERE run_id=?`).bind(runId).run();
+    }
+    const passed=results.filter(x=>x.result==="PASS").length;
+    return jsonResponse({ok:passed===results.length,test_mode:true,isolated_tables_only:true,faucetpay_contacted:false,live_marketplace_tables_touched:false,passed,total:results.length,results,note:"Synthetic idempotency test rows were deleted. The dedicated test table definition remains."},passed===results.length?200:500);
+  } catch(error) {
+    console.error("Marketplace deposit idempotency test failed:",error?.message||"unknown error");
+    return jsonResponse({ok:false,error:error.message||"Deposit idempotency test failed."},error instanceof DeviceAdminError?403:500);
+  }
 }
 
 // ADMIN: ISOLATED D1 ATOMIC-CREDIT TEST HARNESS
