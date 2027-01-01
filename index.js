@@ -2700,7 +2700,7 @@ function buildFaucetPayMerchantCheckout(request,env,amountUnits,depositId) {
   // Normalize the frontend root to exactly one trailing slash before adding
   // the return query string. This preserves the expected /?marketplace_deposit=...
   // format whether the configured URL was supplied with or without a slash.
-  frontendBase.pathname = frontendBase.pathname.replace(/\\/+$/,"") + "/";
+  frontendBase.pathname = frontendBase.pathname.replace(/\/+$/,"") + "/";
   frontendBase.search = "";
   frontendBase.hash = "";
   const frontendRoot = frontendBase.origin + frontendBase.pathname;
