@@ -2754,6 +2754,41 @@ async function processFaucetPayMerchantCallback(request,env,options) {
   }
 }
 
+
+async function verifyMarketplaceDestinationBotAdmin(env, telegramUrl) {
+  if (!env.TELEGRAM_BOT_TOKEN) throw new Error("Rapid Ads Telegram bot is not configured. Please contact support.");
+  const match = String(telegramUrl || "").match(/^https:\/\/(?:www\.)?(?:t\.me|telegram\.me)\/([^/?#]+)/i);
+  const username = match?.[1] || "";
+  if (!username || ["joinchat", "c", "s"].includes(username.toLowerCase()) || username.startsWith("+")) {
+    throw new Error("Use a public Telegram channel or group link so Rapid Ads can verify its administrator permissions.");
+  }
+  const call = async (method, payload) => {
+    let response, data;
+    try {
+      response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload), signal: AbortSignal.timeout(10000)
+      });
+      data = await response.json();
+    } catch (error) {
+      console.error(`Marketplace Telegram ${method} failed:`, error?.message || "unknown error");
+      throw new Error("Telegram permission verification is temporarily unavailable. Please try again.");
+    }
+    if (!response.ok || data?.ok !== true) {
+      console.error(`Marketplace Telegram ${method} rejected:`, data?.description || response.status);
+      throw new Error("Rapid Ads could not access or verify this channel/group. Add the Rapid Ads bot as an administrator, then try again.");
+    }
+    return data.result;
+  };
+  const me = await call("getMe", {});
+  const chat = await call("getChat", { chat_id: `@${username}` });
+  const member = await call("getChatMember", { chat_id: chat.id, user_id: me.id });
+  if (!["administrator", "creator"].includes(member?.status)) {
+    throw new Error("The Rapid Ads bot is not an administrator of this channel or group. Add it as an administrator, then verify again.");
+  }
+  return { chatId: String(chat.id), username: chat.username || username };
+}
+
 async function handleMarketplaceCampaignCreate(request, env) {
   try {
     const { body,user,db } = await marketplaceAuthenticate(request,env);
@@ -2764,6 +2799,9 @@ async function handleMarketplaceCampaignCreate(request, env) {
     const title = marketplaceSafeText(body.title,100,"Campaign title");
     const description = marketplaceSafeText(body.description,2000,"Campaign description");
     const telegramUrl = marketplaceTelegramUrl(body.telegram_url);
+    const destinationBot = (type === "CHANNEL" || type === "GROUP")
+      ? await verifyMarketplaceDestinationBotAdmin(env, telegramUrl)
+      : null;
     const maxCompletions = Number(body.max_completions);
     if (!Number.isSafeInteger(maxCompletions) || maxCompletions < 100 || maxCompletions > 100000) throw new Error("A campaign must include at least 100 completions (maximum 100,000).");
     const duration = type === "BOT" || type === "MINI_APP" ? Number(body.duration_seconds) : null;
@@ -2782,7 +2820,7 @@ async function handleMarketplaceCampaignCreate(request, env) {
       ).run();
     if (type === "CHANNEL" || type === "GROUP") {
       const m = telegramUrl.match(/^https:\/\/(?:www\.)?(?:t\.me|telegram\.me)\/([^/?#]+)/i);
-      await db.prepare(`INSERT INTO marketplace_membership_targets (campaign_id,target_username,bot_status) VALUES (?,?,'NOT_CHECKED')`).bind(id,m?m[1]:null).run();
+      await db.prepare(`INSERT INTO marketplace_membership_targets (campaign_id,target_username,telegram_chat_id,bot_status,bot_can_restrict_members,verified_at,last_checked_at) VALUES (?,?,?,'ADMIN',0,?,?)`).bind(id,m?m[1]:null,destinationBot.chatId,now,now).run();
     }
 
     // Automatically reserve the full campaign budget and submit for review
@@ -2823,6 +2861,9 @@ async function handleMarketplaceCampaignUpdate(request, env) {
     const title = marketplaceSafeText(body.title,100,"Campaign title");
     const description = marketplaceSafeText(body.description,2000,"Campaign description");
     const telegramUrl = marketplaceTelegramUrl(body.telegram_url);
+    const destinationBot = (type === "CHANNEL" || type === "GROUP")
+      ? await verifyMarketplaceDestinationBotAdmin(env, telegramUrl)
+      : null;
     const maxCompletions = Number(body.max_completions);
     if (!Number.isSafeInteger(maxCompletions) || maxCompletions < 100 || maxCompletions > 100000) throw new Error("A campaign must include at least 100 completions (maximum 100,000).");
     const timed = type === "BOT" || type === "MINI_APP";
@@ -2838,7 +2879,7 @@ async function handleMarketplaceCampaignUpdate(request, env) {
     if (!update.meta || update.meta.changes !== 1) return jsonResponse({ok:false,error:"Draft could not be updated. Refresh and try again."},409);
     if (type === "CHANNEL" || type === "GROUP") {
       const match = telegramUrl.match(/^https:\/\/(?:www\.)?(?:t\.me|telegram\.me)\/([^/?#]+)/i);
-      await db.prepare(`INSERT INTO marketplace_membership_targets (campaign_id,target_username,bot_status) VALUES (?,?, 'NOT_CHECKED') ON CONFLICT(campaign_id) DO UPDATE SET target_username=excluded.target_username,telegram_chat_id=NULL,bot_status='NOT_CHECKED',bot_can_restrict_members=NULL,last_error=NULL,verified_at=NULL,last_checked_at=NULL`).bind(campaignId,match?match[1]:null).run();
+      await db.prepare(`INSERT INTO marketplace_membership_targets (campaign_id,target_username,telegram_chat_id,bot_status,bot_can_restrict_members,verified_at,last_checked_at) VALUES (?,?,?,'ADMIN',0,?,?) ON CONFLICT(campaign_id) DO UPDATE SET target_username=excluded.target_username,telegram_chat_id=excluded.telegram_chat_id,bot_status='ADMIN',bot_can_restrict_members=0,last_error=NULL,verified_at=excluded.verified_at,last_checked_at=excluded.last_checked_at`).bind(campaignId,match?match[1]:null,destinationBot.chatId,now,now).run();
     } else {
       await db.prepare(`DELETE FROM marketplace_membership_targets WHERE campaign_id=?`).bind(campaignId).run();
     }
@@ -2853,6 +2894,9 @@ async function handleMarketplaceCampaignSubmit(request, env) {
     if (!/^mc_[0-9a-f-]{36}$/i.test(campaignId)) return jsonResponse({ok:false,error:"Invalid campaign ID."},400);
     const campaign=await db.prepare(`SELECT * FROM marketplace_campaigns WHERE id=? AND advertiser_telegram_id=?`).bind(campaignId,user.id).first();
     if(!campaign || campaign.status!=="DRAFT") return jsonResponse({ok:false,error:"Draft campaign not found or already submitted."},404);
+    if (campaign.campaign_type === "CHANNEL" || campaign.campaign_type === "GROUP") {
+      await verifyMarketplaceDestinationBotAdmin(env, campaign.telegram_url);
+    }
     const wallet=await db.prepare(`SELECT available_units FROM marketplace_wallets WHERE advertiser_telegram_id=?`).bind(user.id).first();
     if(!wallet || Number(wallet.available_units)<Number(campaign.budget_units)) return jsonResponse({ok:false,error:"Insufficient available funds. Fund your advertiser wallet before submitting this campaign.",required_units:campaign.budget_units,available_units:wallet?.available_units||0,deposit_enabled:false},409);
     const now=unixTime();
@@ -3211,15 +3255,8 @@ async function handleAdminMarketplaceCampaignReview(request,env) {
     if(!/^mc_[0-9a-f-]{36}$/i.test(id) || !["APPROVE","REJECT"].includes(action)) return jsonResponse({ok:false,error:"Valid campaign ID and APPROVE or REJECT action are required."},400);
     const campaign=await db.prepare(`SELECT id,status,campaign_type FROM marketplace_campaigns WHERE id=?`).bind(id).first();
     if(!campaign || campaign.status!=="PENDING_REVIEW") return jsonResponse({ok:false,error:"Pending campaign not found."},404);
-    if (action === "APPROVE" && campaign.campaign_type === "CHANNEL") {
-      const target = await db.prepare(`SELECT telegram_chat_id,target_username FROM marketplace_membership_targets WHERE campaign_id=?`).bind(id).first();
-      const verification = await verifyMarketplaceChannelBotAdmin(env, target);
-      const checkedAt = unixTime();
-      await db.prepare(`UPDATE marketplace_membership_targets SET telegram_chat_id=COALESCE(?,telegram_chat_id),bot_status=?,bot_can_restrict_members=?,last_error=?,verified_at=?,last_checked_at=? WHERE campaign_id=?`)
-        .bind(verification.chatId || null, verification.status, verification.ok ? (verification.canRestrict ? 1 : 0) : null,
-          verification.ok ? null : verification.error, verification.ok ? checkedAt : null, checkedAt, id).run();
-      if (!verification.ok) return jsonResponse({ok:false,error:verification.error,bot_status:verification.status,approval_blocked:true},409);
-    }
+    // Channel/group bot-admin permission is verified before a campaign can
+    // be saved or submitted. Admin review does not repeat that check.
     const next=action==="APPROVE"?"ACTIVE":"REJECTED";
     const now=unixTime();
     const statements=[
