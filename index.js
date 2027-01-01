@@ -294,6 +294,10 @@ export default {
         return await handleAdminMarketplaceFaucetPayCheckoutTest(request, env);
       }
 
+      if (path === "/admin/marketplace-underpayment-acceptance-test" && request.method === "POST") {
+        return await handleAdminMarketplaceUnderpaymentAcceptanceTest(request, env);
+      }
+
       if (path === "/admin/marketplace-campaigns" && request.method === "POST") {
         return await handleAdminMarketplaceCampaigns(request, env);
       }
@@ -2650,13 +2654,19 @@ function marketplaceUnitsToAmount(units) {
   const n = Number(units);
   return `${Math.floor(n / 100000000)}.${String(n % 100000000).padStart(8,"0")}`;
 }
+// Shared server-side policy gate used by both test drafts and real deposits.
+// Only the literal boolean true counts as explicit advertiser acceptance.
+function hasAcceptedMarketplaceUnderpaymentWarning(body) {
+  return !!body && body.deposit_warning_accepted === true;
+}
+
 async function handleMarketplaceDepositDraft(request, env) {
   try {
     if (env.FAUCETPAY_MERCHANT_TEST_MODE !== "true") return jsonResponse({ok:false,error:"Test deposit drafts are disabled."},403);
     const {body,user,db} = await marketplaceAuthenticate(request,env);
     const advertiser = await db.prepare(`SELECT status FROM marketplace_advertisers WHERE telegram_id=?`).bind(user.id).first();
     if (!advertiser || advertiser.status !== "ACTIVE") return jsonResponse({ok:false,error:"Open an active advertiser account before creating a test draft."},403);
-    if (body.deposit_warning_accepted !== true) return jsonResponse({ok:false,error:"You must accept the underpayment warning before creating a test deposit draft. Underpayments are not credited or refunded and may be permanently lost."},400);
+    if (!hasAcceptedMarketplaceUnderpaymentWarning(body)) return jsonResponse({ok:false,error:"You must accept the underpayment warning before creating a test deposit draft. Underpayments are not credited or refunded and may be permanently lost."},400);
     const units = marketplaceAmountToUnits(body.amount);
     const clientKey = String(body.idempotency_key || "").trim();
     if (!/^[A-Za-z0-9_-]{16,100}$/.test(clientKey)) return jsonResponse({ok:false,error:"A valid idempotency key is required. Please retry the draft request."},400);
@@ -2691,7 +2701,7 @@ async function handleMarketplaceDepositCreate(request, env) {
     if (!advertiser || advertiser.status !== "ACTIVE") return jsonResponse({ok:false,error:"Open an active advertiser account before depositing."},403);
     // Explicit advertiser acceptance is mandatory and independently enforced
     // by the server; a frontend-only checkbox is not sufficient.
-    if (body.deposit_warning_accepted !== true) {
+    if (!hasAcceptedMarketplaceUnderpaymentWarning(body)) {
       return jsonResponse({ok:false,error:"You must accept the underpayment warning before proceeding. Payments below the expected amount are not credited or refunded and may be permanently lost."},400);
     }
     const units = marketplaceAmountToUnits(body.amount);
@@ -3240,6 +3250,52 @@ async function handleAdminMarketplaceAtomicCreditTest(request, env) {
 }
 
 
+
+// ADMIN: UNDERPAYMENT ACCEPTANCE ENFORCEMENT TEST
+// Exercises the exact shared policy gate used by both deposit handlers.
+// No D1 access, payment creation, provider calls, or wallet changes occur.
+async function handleAdminMarketplaceUnderpaymentAcceptanceTest(request, env) {
+  try {
+    if (env.FAUCETPAY_MERCHANT_TEST_MODE !== "true") return jsonResponse({ok:false,error:"Underpayment acceptance tests require FAUCETPAY_MERCHANT_TEST_MODE=true."},403);
+    if (env.FAUCETPAY_MERCHANT_ENABLED === "true") return jsonResponse({ok:false,error:"Underpayment acceptance tests are disabled while merchant deposits are enabled."},403);
+    await marketplaceAuthenticateAdmin(request,env);
+
+    const results=[];
+    const record=(name,passed,detail)=>results.push({test:name,result:passed?"PASS":"FAIL",detail});
+    const rejectedValues=[
+      {label:"missing_field",body:{}},
+      {label:"false_boolean",body:{deposit_warning_accepted:false}},
+      {label:"string_true",body:{deposit_warning_accepted:"true"}},
+      {label:"numeric_one",body:{deposit_warning_accepted:1}},
+      {label:"null_value",body:{deposit_warning_accepted:null}}
+    ];
+    for (const item of rejectedValues) {
+      const rejected=!hasAcceptedMarketplaceUnderpaymentWarning(item.body);
+      record(`reject_${item.label}`,rejected,{deposit_warning_accepted:item.body.deposit_warning_accepted??null,rejected});
+    }
+    const accepted=hasAcceptedMarketplaceUnderpaymentWarning({deposit_warning_accepted:true});
+    record("accept_literal_boolean_true",accepted,{deposit_warning_accepted:true,accepted});
+
+    const passed=results.filter(x=>x.result==="PASS").length;
+    return jsonResponse({
+      ok:passed===results.length,
+      test:"marketplace_underpayment_acceptance_enforcement",
+      passed,
+      failed:results.length-passed,
+      total:results.length,
+      results,
+      safety:{
+        faucetpay_contacted:false,
+        live_marketplace_tables_touched:false,
+        deposit_created:false,
+        wallet_credited:false,
+        merchant_deposits_enabled:env.FAUCETPAY_MERCHANT_ENABLED==="true"
+      }
+    });
+  } catch(error) {
+    return jsonResponse({ok:false,error:error.message||"Underpayment acceptance test failed."},400);
+  }
+}
 
 // ADMIN: MOCKED FAUCETPAY CHECKOUT PARAMETER TEST
 // Exercises the exact checkout builder used by the live deposit-create handler.
