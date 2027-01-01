@@ -2696,7 +2696,7 @@ async function handleMarketplaceDepositCreate(request, env) {
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create deposit."},400); }
 }
 function buildFaucetPayMerchantCheckout(request,env,amountUnits,depositId) {
-  const base = String(env.MARKETPLACE_FRONTEND_URL || "https://rapid-ads-marketplace-staging-frontend.pages.dev/").replace(/\\/$/,"");
+  const base = String(env.MARKETPLACE_FRONTEND_URL || "https://rapid-ads-marketplace-staging-frontend.pages.dev/").replace(/\/$/,"");
   const callbackUrl = new URL("/faucetpay-merchant-callback", request.url).toString();
   return {
     action:"https://faucetpay.io/merchant/webscr",
