@@ -269,6 +269,8 @@ export default {
       if (path === "/marketplace/campaign-submit" && request.method === "POST") {
         return await handleMarketplaceCampaignSubmit(request, env);
       }
+      if (path === "/marketplace/campaign-delete" && request.method === "POST") return await handleMarketplaceCampaignDelete(request, env);
+      if (path === "/marketplace/campaign-add-funds" && request.method === "POST") return await handleMarketplaceCampaignAddFunds(request, env);
 
       if (path === "/admin/marketplace-atomic-credit-test" && request.method === "POST") {
         return await handleAdminMarketplaceAtomicCreditTest(request, env);
@@ -2604,7 +2606,7 @@ async function handleMarketplaceDashboard(request, env) {
     if (advertiser.status !== "ACTIVE") return jsonResponse({ ok:false,error:"Your advertiser account is suspended." },403);
     const [wallet,campaigns] = await Promise.all([
       db.prepare(`SELECT available_units,reserved_units FROM marketplace_wallets WHERE advertiser_telegram_id=?`).bind(user.id).first(),
-      db.prepare(`SELECT id,campaign_type,title,description,telegram_url,duration_seconds,reward_units,max_completions,budget_units,disclosure_accepted,status,review_note,created_at,updated_at FROM marketplace_campaigns WHERE advertiser_telegram_id=? ORDER BY created_at DESC LIMIT 100`).bind(user.id).all()
+      db.prepare(`SELECT id,campaign_type,title,description,telegram_url,duration_seconds,reward_units,max_completions,budget_units,disclosure_accepted,status,review_note,pause_reason,pause_note,created_at,updated_at FROM marketplace_campaigns WHERE advertiser_telegram_id=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 100`).bind(user.id).all()
     ]);
     const deposits = await db.prepare(`SELECT id,amount_units,status,created_at,updated_at,confirmed_at FROM marketplace_deposits WHERE advertiser_telegram_id=? ORDER BY created_at DESC LIMIT 20`).bind(user.id).all();
     return jsonResponse({ ok:true,registered:true,advertiser,wallet:wallet||{available_units:0,reserved_units:0},campaigns:campaigns.results||[],deposits:deposits.results||[],pricing:{advertiser_cost_units:MARKETPLACE_TOTAL_COST_UNITS,user_reward_units:MARKETPLACE_USER_REWARD_UNITS,completions_per_usd:500},deposits_enabled:env.FAUCETPAY_MERCHANT_ENABLED === "true",deposit_test_mode:env.FAUCETPAY_MERCHANT_TEST_MODE === "true" });
@@ -2782,7 +2784,28 @@ async function handleMarketplaceCampaignCreate(request, env) {
       const m = telegramUrl.match(/^https:\/\/(?:www\.)?(?:t\.me|telegram\.me)\/([^/?#]+)/i);
       await db.prepare(`INSERT INTO marketplace_membership_targets (campaign_id,target_username,bot_status) VALUES (?,?,'NOT_CHECKED')`).bind(id,m?m[1]:null).run();
     }
-    return jsonResponse({ok:true,campaign_id:id,status:"DRAFT",pricing:{max_completions:maxCompletions,user_reward_per_completion_units:MARKETPLACE_USER_REWARD_UNITS,advertiser_cost_per_completion_units:MARKETPLACE_TOTAL_COST_UNITS,duration_surcharge_units:durationSurchargeUnits,total_required_budget_units:budgetUnits},message:"Campaign draft created. It cannot be submitted for review until the advertiser wallet is funded."},201);
+
+    // Automatically reserve the full campaign budget and submit for review
+    // when sufficient verified available wallet funds exist. The D1 batch
+    // makes the reservation, budget record, status change and ledger entries atomic.
+    const wallet = await db.prepare(`SELECT available_units FROM marketplace_wallets WHERE advertiser_telegram_id=?`).bind(user.id).first();
+    let finalStatus = "DRAFT";
+    let message = "Campaign saved as a draft because your available balance is insufficient. Deposit enough funds, then tap SUBMIT FOR ADMIN REVIEW.";
+    if (wallet && Number(wallet.available_units) >= budgetUnits) {
+      const reserveNow = unixTime();
+      const results = await db.batch([
+        db.prepare(`UPDATE marketplace_wallets SET available_units=available_units-?,reserved_units=reserved_units+?,updated_at=? WHERE advertiser_telegram_id=? AND available_units>=?`).bind(budgetUnits,budgetUnits,reserveNow,user.id,budgetUnits),
+        db.prepare(`INSERT INTO marketplace_campaign_budget (campaign_id,advertiser_telegram_id,reserved_units,spent_units,released_units,updated_at) SELECT ?,?,?,0,0,? WHERE changes()=1`).bind(id,user.id,budgetUnits,reserveNow),
+        db.prepare(`UPDATE marketplace_campaigns SET status='PENDING_REVIEW',updated_at=? WHERE id=? AND status='DRAFT' AND changes()=1`).bind(reserveNow,id),
+        db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'AVAILABLE',?,?,? ,?,'Campaign budget reserved',? WHERE changes()=1`).bind(randomId("ml"),user.id,-budgetUnits,"CAMPAIGN",id,`campaign-reserve:${id}`,reserveNow),
+        db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'RESERVED',?,?,? ,?,'Campaign budget reserved',? WHERE changes()=1`).bind(randomId("ml"),user.id,budgetUnits,"CAMPAIGN",id,`campaign-reserve-credit:${id}`,reserveNow),
+        db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?, 'ATOMICITY_GUARD_FAIL', '', 'AVAILABLE', 1, 'GUARD', ?, ?, 'Rollback guard', ? WHERE changes()<>1`).bind(randomId("mlguard"),id,`campaign-reserve-guard:${id}`,reserveNow)
+      ]);
+      if (Number(results[0]?.meta?.changes||0) !== 1) throw new Error("Wallet balance changed while creating the campaign. Refresh your dashboard and try again.");
+      finalStatus = "PENDING_REVIEW";
+      message = "Campaign submitted automatically for administrator review. Its full budget has been reserved.";
+    }
+    return jsonResponse({ok:true,campaign_id:id,status:finalStatus,pricing:{max_completions:maxCompletions,user_reward_per_completion_units:MARKETPLACE_USER_REWARD_UNITS,advertiser_cost_per_completion_units:MARKETPLACE_TOTAL_COST_UNITS,duration_surcharge_units:durationSurchargeUnits,total_required_budget_units:budgetUnits},message},201);
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create campaign."},400); }
 }
 
@@ -2843,6 +2866,47 @@ async function handleMarketplaceCampaignSubmit(request, env) {
     if(Number(results[0]?.meta?.changes||0)!==1) return jsonResponse({ok:false,error:"Wallet balance changed. Refresh your dashboard and try again."},409);
     return jsonResponse({ok:true,campaign_id:campaignId,status:"PENDING_REVIEW",reserved_units:campaign.budget_units,message:"Campaign submitted for administrator review."});
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to submit campaign."},400); }
+}
+
+
+async function handleMarketplaceCampaignDelete(request, env) {
+  try {
+    const {body,user,db}=await marketplaceAuthenticate(request,env);
+    const id=String(body.campaign_id||"");
+    if(!/^mc_[0-9a-f-]{36}$/i.test(id)) throw new Error("Invalid campaign ID.");
+    const result=await db.prepare(`UPDATE marketplace_campaigns SET deleted_at=?,updated_at=? WHERE id=? AND advertiser_telegram_id=? AND status IN ('DRAFT','REJECTED') AND deleted_at IS NULL`).bind(unixTime(),unixTime(),id,user.id).run();
+    if(Number(result.meta?.changes||0)!==1) return jsonResponse({ok:false,error:"Only your own DRAFT or REJECTED campaigns can be deleted."},409);
+    return jsonResponse({ok:true,message:"Campaign removed from your dashboard. Financial and audit records were preserved."});
+  } catch(e){return jsonResponse({ok:false,error:e.message||"Unable to delete campaign."},400);}
+}
+
+async function handleMarketplaceCampaignAddFunds(request, env) {
+  try {
+    const {body,user,db}=await marketplaceAuthenticate(request,env);
+    const id=String(body.campaign_id||"");
+    const additional=Number(body.additional_completions);
+    if(!/^mc_[0-9a-f-]{36}$/i.test(id)) throw new Error("Invalid campaign ID.");
+    if(!Number.isSafeInteger(additional)||additional<1||additional>100000) throw new Error("Enter a positive additional completion count (maximum 100,000).");
+    const campaign=await db.prepare(`SELECT id,status,max_completions,budget_units,pause_reason,deleted_at FROM marketplace_campaigns WHERE id=? AND advertiser_telegram_id=?`).bind(id,user.id).first();
+    if(!campaign||campaign.deleted_at!==null||!['ACTIVE','PAUSED','COMPLETED'].includes(campaign.status)) return jsonResponse({ok:false,error:"Add Funds is available only for your own ACTIVE, PAUSED or COMPLETED campaigns."},409);
+    const cost=additional*MARKETPLACE_TOTAL_COST_UNITS;
+    if(!Number.isSafeInteger(cost)||!Number.isSafeInteger(Number(campaign.max_completions)+additional)) throw new Error("Additional campaign budget is too large.");
+    const wallet=await db.prepare(`SELECT available_units FROM marketplace_wallets WHERE advertiser_telegram_id=?`).bind(user.id).first();
+    if(!wallet||Number(wallet.available_units)<cost) return jsonResponse({ok:false,error:"Insufficient available wallet funds.",required_units:cost,available_units:Number(wallet?.available_units||0)},409);
+    const now=unixTime();
+    const resume=campaign.status==='COMPLETED' || (campaign.status==='PAUSED' && ['TARGET_REACHED','BUDGET_EXHAUSTED'].includes(String(campaign.pause_reason||'')));
+    const nextStatus=resume?'ACTIVE':campaign.status;
+    const results=await db.batch([
+      db.prepare(`UPDATE marketplace_wallets SET available_units=available_units-?,reserved_units=reserved_units+?,updated_at=? WHERE advertiser_telegram_id=? AND available_units>=?`).bind(cost,cost,now,user.id,cost),
+      db.prepare(`UPDATE marketplace_campaign_budget SET reserved_units=reserved_units+?,updated_at=? WHERE campaign_id=? AND advertiser_telegram_id=? AND changes()=1`).bind(cost,now,id,user.id),
+      db.prepare(`UPDATE marketplace_campaigns SET max_completions=max_completions+?,budget_units=budget_units+?,status=?,pause_reason=CASE WHEN ?='ACTIVE' THEN NULL ELSE pause_reason END,pause_note=CASE WHEN ?='ACTIVE' THEN NULL ELSE pause_note END,updated_at=? WHERE id=? AND advertiser_telegram_id=? AND status=? AND deleted_at IS NULL AND changes()=1`).bind(additional,cost,nextStatus,nextStatus,nextStatus,now,id,user.id,campaign.status),
+      db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'AVAILABLE',?,'CAMPAIGN',?,?, 'Additional campaign budget reserved',? WHERE changes()=1`).bind(randomId('ml'),user.id,-cost,id,`campaign-topup:${id}:${now}`,now),
+      db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'RESERVED',?,'CAMPAIGN',?,?, 'Additional campaign budget reserved',? WHERE changes()=1`).bind(randomId('ml'),user.id,cost,id,`campaign-topup-credit:${id}:${now}`,now),
+      db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?, 'ATOMICITY_GUARD_FAIL', '', 'AVAILABLE', 1, 'GUARD', ?, ?, 'Rollback guard', ? WHERE changes()<>1`).bind(randomId('mlguard'),id,`campaign-topup-guard:${id}:${now}`,now)
+    ]);
+    if(Number(results[0]?.meta?.changes||0)!==1) return jsonResponse({ok:false,error:"Wallet balance changed. Refresh and try again."},409);
+    return jsonResponse({ok:true,status:nextStatus,additional_completions:additional,reserved_units:cost,message:nextStatus==='ACTIVE'?'Additional budget reserved; campaign is ACTIVE.':'Additional budget reserved. Campaign remains PAUSED because its pause reason is not eligible for automatic resumption.'});
+  } catch(e){return jsonResponse({ok:false,error:e.message||"Unable to add campaign funds."},400);}
 }
 
 async function marketplaceAuthenticateAdmin(request,env) {
