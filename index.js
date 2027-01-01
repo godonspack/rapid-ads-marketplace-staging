@@ -274,8 +274,16 @@ export default {
         return await handleAdminMarketplaceAtomicCreditTest(request, env);
       }
 
+      if (path === "/admin/marketplace-faucetpay-callback-test" && request.method === "POST") {
+        return await handleAdminMarketplaceFaucetPayCallbackTest(request, env);
+      }
+
       if (path === "/admin/marketplace-campaigns" && request.method === "POST") {
         return await handleAdminMarketplaceCampaigns(request, env);
+      }
+
+      if (path === "/admin/marketplace-staging-test-credit" && request.method === "POST") {
+        return await handleAdminMarketplaceStagingTestCredit(request, env);
       }
 
       if (path === "/admin/marketplace-campaign-review" && request.method === "POST") {
@@ -2673,11 +2681,27 @@ async function handleMarketplaceDepositCreate(request, env) {
     const now = unixTime();
     await db.prepare(`INSERT INTO marketplace_deposits (id,advertiser_telegram_id,provider,amount_units,status,idempotency_key,created_at,updated_at) VALUES (?,?,'FAUCETPAY',?,'PENDING',?,?,?)`).bind(id,user.id,units,`faucetpay-deposit:${id}`,now,now).run();
     const base = String(env.MARKETPLACE_FRONTEND_URL || "https://rapid-ads-marketplace-staging-frontend.pages.dev/");
-    return jsonResponse({ok:true,deposit_id:id,checkout:{action:"https://faucetpay.io/merchant/webscr",method:"POST",fields:{merchant_username:"godonspack",item_description:"Rapid Ads Marketplace wallet deposit",amount1:marketplaceUnitsToAmount(units),currency1:"USDT",currency2:"USDT",custom:id,success_url:base+"?marketplace_deposit=success",cancel_url:base+"?marketplace_deposit=cancel"}}});
+    const callbackUrl = new URL("/faucetpay-merchant-callback", request.url).toString();
+    return jsonResponse({ok:true,deposit_id:id,checkout:{action:"https://faucetpay.io/merchant/webscr",method:"POST",fields:{merchant_username:"godonspack",item_description:"Rapid Ads Marketplace wallet deposit",amount1:marketplaceUnitsToAmount(units),currency1:"USDT",currency2:"USDT",custom:id,callback_url:callbackUrl,success_url:base+"?marketplace_deposit=success",cancel_url:base+"?marketplace_deposit=cancel"}}});
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create deposit."},400); }
 }
 async function handleFaucetPayMerchantCallback(request,env) {
+  return await processFaucetPayMerchantCallback(request, env, {
+    depositsTable: "marketplace_deposits",
+    walletsTable: "marketplace_wallets",
+    ledgerTable: "marketplace_ledger",
+    fetchImpl: (...args) => fetch(...args)
+  });
+}
+
+// Shared callback processor. Table names are fixed internal constants: production
+// uses live marketplace tables; the admin test harness supplies isolated test tables.
+async function processFaucetPayMerchantCallback(request,env,options) {
   const fail = (message,status=400) => new Response(message,{status,headers:{"Content-Type":"text/plain; charset=utf-8"}});
+  const depositsTable = options.depositsTable;
+  const walletsTable = options.walletsTable;
+  const ledgerTable = options.ledgerTable;
+  const fetchImpl = options.fetchImpl;
   try {
     if (request.headers.get("content-type")?.toLowerCase().includes("application/x-www-form-urlencoded") !== true) return fail("Expected form callback",415);
     const raw = await request.text();
@@ -2687,49 +2711,44 @@ async function handleFaucetPayMerchantCallback(request,env) {
     const depositId = String(form.get("custom")||"");
     if (!/^[a-zA-Z0-9_-]{10,160}$/.test(token) || !/^md_[0-9a-f-]{36}$/i.test(depositId)) return fail("Invalid callback identifiers");
     const db = getDatabase(env);
-    let deposit = await db.prepare(`SELECT * FROM marketplace_deposits WHERE id=? AND provider='FAUCETPAY'`).bind(depositId).first();
+    let deposit = await db.prepare(`SELECT * FROM ${depositsTable} WHERE id=? AND provider='FAUCETPAY'`).bind(depositId).first();
     if (!deposit) return fail("Unknown deposit",404);
     if (deposit.status === "CREDITED") return new Response("OK",{status:200});
     if (deposit.status === "PENDING") {
-      const verifyResponse = await fetch(`https://faucetpay.io/merchant/get-payment/${encodeURIComponent(token)}`,{method:"GET",headers:{"Accept":"application/json"}});
+      const verifyResponse = await fetchImpl(`https://faucetpay.io/merchant/get-payment/${encodeURIComponent(token)}`,{method:"GET",headers:{"Accept":"application/json"}});
       if (!verifyResponse.ok) return fail("FaucetPay verification unavailable",502);
       const verified = await verifyResponse.json();
       if (verified.valid !== true || String(verified.merchant_username||"").toLowerCase() !== "godonspack" || String(verified.custom||"") !== depositId || String(verified.currency1||"").toUpperCase() !== "USDT" || String(verified.currency2||"").toUpperCase() !== "USDT" || !String(verified.transaction_id||"")) return fail("Payment verification did not match this deposit",400);
       const paidUnits = marketplacePaymentAmountToUnits(verified.amount1);
       if (paidUnits < Number(deposit.amount_units)) {
-        await db.prepare(`UPDATE marketplace_deposits SET status='PARTIALLY_PAID',provider_payload_json=?,updated_at=? WHERE id=? AND status='PENDING'`).bind(JSON.stringify(verified),unixTime(),depositId).run();
+        await db.prepare(`UPDATE ${depositsTable} SET status='PARTIALLY_PAID',provider_payload_json=?,updated_at=? WHERE id=? AND status='PENDING'`).bind(JSON.stringify(verified),unixTime(),depositId).run();
         return new Response("Payment amount is below the requested deposit",{status:200});
       }
-      const saved = await db.prepare(`UPDATE marketplace_deposits SET status='CONFIRMED',provider_reference=?,provider_payload_json=?,confirmed_at=?,updated_at=? WHERE id=? AND status='PENDING'`).bind(String(verified.transaction_id),JSON.stringify(verified),unixTime(),unixTime(),depositId).run();
+      const saved = await db.prepare(`UPDATE ${depositsTable} SET status='CONFIRMED',provider_reference=?,provider_payload_json=?,confirmed_at=?,updated_at=? WHERE id=? AND status='PENDING'`).bind(String(verified.transaction_id),JSON.stringify(verified),unixTime(),unixTime(),depositId).run();
       if (!saved.meta || saved.meta.changes !== 1) {
-        deposit = await db.prepare(`SELECT * FROM marketplace_deposits WHERE id=?`).bind(depositId).first();
+        deposit = await db.prepare(`SELECT * FROM ${depositsTable} WHERE id=?`).bind(depositId).first();
         if (!deposit || !["CONFIRMED","CREDITED"].includes(deposit.status)) return fail("Unable to record verified payment",503);
       }
     }
-    deposit = await db.prepare(`SELECT * FROM marketplace_deposits WHERE id=? AND provider='FAUCETPAY'`).bind(depositId).first();
+    deposit = await db.prepare(`SELECT * FROM ${depositsTable} WHERE id=? AND provider='FAUCETPAY'`).bind(depositId).first();
     if (deposit?.status === "CREDITED") return new Response("OK",{status:200});
     if (!deposit || deposit.status !== "CONFIRMED" || !deposit.provider_payload_json || !deposit.provider_reference) return fail("Deposit is not ready for crediting",409);
     const verified = JSON.parse(deposit.provider_payload_json);
     const creditUnits = marketplacePaymentAmountToUnits(verified.amount1);
     const now = unixTime();
-    await db.prepare(`INSERT OR IGNORE INTO marketplace_wallets (advertiser_telegram_id,available_units,reserved_units,updated_at) VALUES (?,0,0,?)`).bind(deposit.advertiser_telegram_id,now).run();
+    await db.prepare(`INSERT OR IGNORE INTO ${walletsTable} (advertiser_telegram_id,available_units,reserved_units,updated_at) VALUES (?,0,0,?)`).bind(deposit.advertiser_telegram_id,now).run();
     const results = await db.batch([
-      db.prepare(`UPDATE marketplace_deposits SET status='CREDITED',updated_at=? WHERE id=? AND status='CONFIRMED' AND provider_reference=?`).bind(now,depositId,deposit.provider_reference),
-      db.prepare(`UPDATE marketplace_wallets SET available_units=available_units+?,updated_at=? WHERE advertiser_telegram_id=? AND changes()=1`).bind(creditUnits,now,deposit.advertiser_telegram_id),
-      db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'AVAILABLE',?,'DEPOSIT',?,?,?,? WHERE changes()=1`).bind(randomId("ml"),deposit.advertiser_telegram_id,creditUnits,depositId,`faucetpay-deposit:${deposit.provider_reference}`,`FaucetPay deposit ${deposit.provider_reference}`,now),
-      // Assert that the ledger insert affected exactly one row. If any earlier
-      // guarded statement was a no-op, this deliberately raises a SQLite error;
-      // D1 rolls back the entire batch, including the CREDITED status update.
+      db.prepare(`UPDATE ${depositsTable} SET status='CREDITED',updated_at=? WHERE id=? AND status='CONFIRMED' AND provider_reference=?`).bind(now,depositId,deposit.provider_reference),
+      db.prepare(`UPDATE ${walletsTable} SET available_units=available_units+?,updated_at=? WHERE advertiser_telegram_id=? AND changes()=1`).bind(creditUnits,now,deposit.advertiser_telegram_id),
+      db.prepare(`INSERT INTO ${ledgerTable} (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'AVAILABLE',?,'DEPOSIT',?,?,?,? WHERE changes()=1`).bind(randomId("ml"),deposit.advertiser_telegram_id,creditUnits,depositId,`faucetpay-deposit:${deposit.provider_reference}`,`FaucetPay deposit ${deposit.provider_reference}`,now),
+      // Force a SQL error if any guarded operation was a no-op. D1 rolls back
+      // the entire batch, including the deposit status transition.
       db.prepare(`SELECT CASE WHEN changes()=1 THEN 1 ELSE json('atomic_wallet_credit_failed') END AS atomicity_check`)
     ]);
     const changed = results?.[0]?.meta?.changes || 0;
     const walletChanged = results?.[1]?.meta?.changes || 0;
     const ledgerChanged = results?.[2]?.meta?.changes || 0;
-    if (changed !== 1 || walletChanged !== 1 || ledgerChanged !== 1) {
-      // Defensive check: the final SQL assertion should already have caused
-      // the D1 batch to roll back if any of these statements did not succeed.
-      throw new Error("Atomic FaucetPay wallet credit did not affect exactly one row per operation.");
-    }
+    if (changed !== 1 || walletChanged !== 1 || ledgerChanged !== 1) throw new Error("Atomic FaucetPay wallet credit did not affect exactly one row per operation.");
     return new Response("OK",{status:200});
   } catch(error) {
     console.error("FaucetPay Merchant callback failed:",error?.message||"unknown error");
@@ -2768,27 +2787,24 @@ async function handleMarketplaceCampaignCreate(request, env) {
       await db.prepare(`INSERT INTO marketplace_membership_targets (campaign_id,target_username,bot_status) VALUES (?,?,'NOT_CHECKED')`).bind(id,m?m[1]:null).run();
     }
 
-    // Automatically reserve the full campaign budget and submit for review
-    // when sufficient verified available wallet funds exist. The D1 batch
-    // makes the reservation, budget record, status change and ledger entries atomic.
+    // If the advertiser already has enough available funds, reserve the full
+    // budget atomically and submit directly to administrator review. Otherwise
+    // leave the campaign as DRAFT without reserving any funds.
     const wallet = await db.prepare(`SELECT available_units FROM marketplace_wallets WHERE advertiser_telegram_id=?`).bind(user.id).first();
-    let finalStatus = "DRAFT";
-    let message = "Campaign saved as a draft because your available balance is insufficient. Deposit enough funds, then tap SUBMIT FOR ADMIN REVIEW.";
+    let status = "DRAFT";
     if (wallet && Number(wallet.available_units) >= budgetUnits) {
       const reserveNow = unixTime();
-      const results = await db.batch([
-        db.prepare(`UPDATE marketplace_wallets SET available_units=available_units-?,reserved_units=reserved_units+?,updated_at=? WHERE advertiser_telegram_id=? AND available_units>=?`).bind(budgetUnits,budgetUnits,reserveNow,user.id,budgetUnits),
+      const reserveResults = await db.batch([
+        db.prepare(`UPDATE marketplace_wallets SET available_units=available_units-?,reserved_units=reserved_units+?,updated_at=? WHERE advertiser_telegram_id=? AND available_units>=? AND EXISTS (SELECT 1 FROM marketplace_advertisers WHERE telegram_id=? AND status='ACTIVE')`).bind(budgetUnits,budgetUnits,reserveNow,user.id,budgetUnits,user.id),
         db.prepare(`INSERT INTO marketplace_campaign_budget (campaign_id,advertiser_telegram_id,reserved_units,spent_units,released_units,updated_at) SELECT ?,?,?,0,0,? WHERE changes()=1`).bind(id,user.id,budgetUnits,reserveNow),
         db.prepare(`UPDATE marketplace_campaigns SET status='PENDING_REVIEW',updated_at=? WHERE id=? AND status='DRAFT' AND changes()=1`).bind(reserveNow,id),
-        db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'AVAILABLE',?,?,? ,?,'Campaign budget reserved',? WHERE changes()=1`).bind(randomId("ml"),user.id,-budgetUnits,"CAMPAIGN",id,`campaign-reserve:${id}`,reserveNow),
-        db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'RESERVED',?,?,? ,?,'Campaign budget reserved',? WHERE changes()=1`).bind(randomId("ml"),user.id,budgetUnits,"CAMPAIGN",id,`campaign-reserve-credit:${id}`,reserveNow),
-        db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?, 'ATOMICITY_GUARD_FAIL', '', 'AVAILABLE', 1, 'GUARD', ?, ?, 'Rollback guard', ? WHERE changes()<>1`).bind(randomId("mlguard"),id,`campaign-reserve-guard:${id}`,reserveNow)
+        db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'AVAILABLE',?,?,?,?,'Campaign budget reserved',? WHERE changes()=1`).bind(randomId("ml"),user.id,-budgetUnits,"CAMPAIGN",id,`campaign-reserve:${id}`,reserveNow),
+        db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'RESERVED',?,?,?,?,'Campaign budget reserved',? WHERE changes()=1`).bind(randomId("ml"),user.id,budgetUnits,"CAMPAIGN",id,`campaign-reserve-credit:${id}`,reserveNow)
       ]);
-      if (Number(results[0]?.meta?.changes||0) !== 1) throw new Error("Wallet balance changed while creating the campaign. Refresh your dashboard and try again.");
-      finalStatus = "PENDING_REVIEW";
-      message = "Campaign submitted automatically for administrator review. Its full budget has been reserved.";
+      if (Number(reserveResults[0]?.meta?.changes || 0) === 1) status = "PENDING_REVIEW";
     }
-    return jsonResponse({ok:true,campaign_id:id,status:finalStatus,pricing:{max_completions:maxCompletions,user_reward_per_completion_units:MARKETPLACE_USER_REWARD_UNITS,advertiser_cost_per_completion_units:MARKETPLACE_TOTAL_COST_UNITS,duration_surcharge_units:durationSurchargeUnits,total_required_budget_units:budgetUnits},message},201);
+    const submitted = status === "PENDING_REVIEW";
+    return jsonResponse({ok:true,campaign_id:id,status,pricing:{max_completions:maxCompletions,user_reward_per_completion_units:MARKETPLACE_USER_REWARD_UNITS,advertiser_cost_per_completion_units:MARKETPLACE_TOTAL_COST_UNITS,duration_surcharge_units:durationSurchargeUnits,total_required_budget_units:budgetUnits},message:submitted?"Campaign budget reserved. Campaign submitted for administrator review.":"Campaign draft created. It cannot be submitted for review until the advertiser wallet is funded."},201);
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create campaign."},400); }
 }
 
@@ -2865,6 +2881,39 @@ async function marketplaceAuthenticateAdmin(request,env) {
   `).bind(admin.id, now, now).run();
   await verifyDeviceBinding(db,admin.id,body.installation_id);
   return {body,admin,db};
+}
+
+// ADMIN: STAGING-ONLY SYNTHETIC ADVERTISER WALLET CREDIT
+// Fixed 0.4 USDT, authenticated admin + bound device, staging flag required,
+// merchant deposits must remain disabled, and one-time idempotency per admin.
+async function handleAdminMarketplaceStagingTestCredit(request, env) {
+  try {
+    if (env.MARKETPLACE_ENV !== "staging" || env.MARKETPLACE_STAGING_TEST_CREDIT_ENABLED !== "true") {
+      return jsonResponse({ok:false,error:"Staging test credit is disabled. Enable it only on the staging Worker."},403);
+    }
+    if (env.FAUCETPAY_MERCHANT_ENABLED === "true") {
+      return jsonResponse({ok:false,error:"Staging test credit is disabled while merchant deposits are enabled."},403);
+    }
+    const {admin,db}=await marketplaceAuthenticateAdmin(request,env);
+    const advertiser=await db.prepare(`SELECT status FROM marketplace_advertisers WHERE telegram_id=?`).bind(admin.id).first();
+    if (!advertiser || advertiser.status !== "ACTIVE") {
+      return jsonResponse({ok:false,error:"The authenticated administrator must also have an active advertiser account to receive this staging credit."},403);
+    }
+    const amountUnits=40000000; // exactly 0.4 USDT
+    const idempotencyKey=`marketplace-staging-test-credit:0.4:${admin.id}`;
+    const existing=await db.prepare(`SELECT id FROM marketplace_ledger WHERE idempotency_key=?`).bind(idempotencyKey).first();
+    if (existing) return jsonResponse({ok:false,error:"The one-time 0.4 USDT staging test credit has already been applied to this administrator account."},409);
+    const now=unixTime();
+    const results=await db.batch([
+      db.prepare(`UPDATE marketplace_wallets SET available_units=available_units+?,updated_at=? WHERE advertiser_telegram_id=? AND EXISTS (SELECT 1 FROM marketplace_advertisers WHERE telegram_id=? AND status='ACTIVE') AND NOT EXISTS (SELECT 1 FROM marketplace_ledger WHERE idempotency_key=?)`).bind(amountUnits,now,admin.id,admin.id,idempotencyKey),
+      db.prepare(`INSERT INTO marketplace_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) SELECT ?,'ADVERTISER',?,'AVAILABLE',?,'STAGING_TEST_CREDIT',?,?,?,? WHERE changes()=1`).bind(randomId("ml"),admin.id,amountUnits,admin.id,idempotencyKey,"Staging-only synthetic advertiser wallet credit (0.4 USDT)",now),
+      db.prepare(`SELECT available_units,reserved_units FROM marketplace_wallets WHERE advertiser_telegram_id=?`).bind(admin.id)
+    ]);
+    if (Number(results[0]?.meta?.changes || 0) !== 1) return jsonResponse({ok:false,error:"Test credit was not applied. The wallet may be missing or the credit was already used."},409);
+    return jsonResponse({ok:true,credited_units:amountUnits,credited_usdt:"0.40000000",wallet:results[2]?.results?.[0]||null,message:"0.4 USDT staging test credit applied successfully."});
+  } catch(error) {
+    return jsonResponse({ok:false,error:error.message||"Unable to apply staging test credit."},400);
+  }
 }
 
 // ADMIN: ISOLATED D1 ATOMIC-CREDIT TEST HARNESS
@@ -2979,6 +3028,109 @@ async function handleAdminMarketplaceAtomicCreditTest(request, env) {
   } catch(error) {
     console.error("Marketplace atomic-credit test failed:",error?.message||"unknown error");
     return jsonResponse({ok:false,error:error.message||"Atomic-credit test failed."},error instanceof DeviceAdminError?403:500);
+  }
+}
+
+
+// ADMIN: ISOLATED FAUCETPAY CALLBACK INTEGRATION TEST HARNESS
+// Runs the real shared callback processor with a mocked provider fetch and
+// dedicated synthetic tables only. It never calls FaucetPay or touches live
+// marketplace deposit, wallet, or ledger tables.
+async function handleAdminMarketplaceFaucetPayCallbackTest(request,env) {
+  try {
+    if (env.FAUCETPAY_MERCHANT_TEST_MODE !== "true") return jsonResponse({ok:false,error:"Callback tests require FAUCETPAY_MERCHANT_TEST_MODE=true."},403);
+    if (env.FAUCETPAY_MERCHANT_ENABLED === "true") return jsonResponse({ok:false,error:"Callback tests are disabled while merchant deposits are enabled."},403);
+    const {db}=await marketplaceAuthenticateAdmin(request,env);
+    const runId=randomId("fp_callback_test");
+    const results=[];
+    const record=(name,passed,detail)=>results.push({test:name,result:passed?"PASS":"FAIL",detail});
+    const tables={depositsTable:"marketplace_callback_test_deposits",walletsTable:"marketplace_callback_test_wallets",ledgerTable:"marketplace_callback_test_ledger"};
+    await db.batch([
+      db.prepare(`CREATE TABLE IF NOT EXISTS marketplace_callback_test_deposits (id TEXT PRIMARY KEY,run_id TEXT NOT NULL,advertiser_telegram_id TEXT NOT NULL,provider TEXT NOT NULL,amount_units INTEGER NOT NULL,status TEXT NOT NULL,provider_reference TEXT UNIQUE,provider_payload_json TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,confirmed_at INTEGER)`),
+      db.prepare(`CREATE TABLE IF NOT EXISTS marketplace_callback_test_wallets (advertiser_telegram_id TEXT PRIMARY KEY,available_units INTEGER NOT NULL DEFAULT 0,reserved_units INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL)`),
+      db.prepare(`CREATE TABLE IF NOT EXISTS marketplace_callback_test_ledger (id TEXT PRIMARY KEY,owner_type TEXT NOT NULL,owner_id TEXT NOT NULL,account TEXT NOT NULL,amount_units INTEGER NOT NULL,reference_type TEXT NOT NULL,reference_id TEXT NOT NULL,idempotency_key TEXT NOT NULL UNIQUE,description TEXT NOT NULL,created_at INTEGER NOT NULL)`)
+    ]);
+    const createDeposit=async(label,requested=100000000)=>{
+      const id=`md_${crypto.randomUUID()}`; const owner=`${runId}_${label}`; const now=unixTime();
+      await db.prepare(`INSERT INTO marketplace_callback_test_deposits (id,run_id,advertiser_telegram_id,provider,amount_units,status,created_at,updated_at) VALUES (?,?,?,'FAUCETPAY',?,'PENDING',?,?)`).bind(id,runId,owner,requested,now,now).run();
+      return {id,owner,token:`test_token_${label}_${runId}`};
+    };
+    const responseFor=(deposit,overrides={})=>({valid:true,transaction_id:`tx_${runId}_${deposit.id.slice(-8)}`,merchant_username:"godonspack",payer_username:"synthetic_payer",amount1:"1.00000000",currency1:"USDT",amount2:"1.00000000",currency2:"USDT",custom:deposit.id,...overrides});
+    const invoke=async(deposit,providerResponse,fetchMode="json")=>{
+      let calls=0;
+      const fetchImpl=async(url,init)=>{calls++; if(!String(url).startsWith("https://faucetpay.io/merchant/get-payment/")) throw new Error("Unexpected mocked fetch URL"); if(fetchMode==="throw") throw new Error("Synthetic provider network failure"); if(fetchMode==="http_error") return new Response("synthetic unavailable",{status:503}); return new Response(JSON.stringify(providerResponse),{status:200,headers:{"Content-Type":"application/json"}});};
+      const req=new Request("https://staging.invalid/faucetpay-merchant-callback",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({token:deposit.token,custom:deposit.id})});
+      const res=await processFaucetPayMerchantCallback(req,env,{...tables,fetchImpl});
+      return {status:res.status,body:await res.text(),fetchCalls:calls};
+    };
+    const snapshot=async(d)=>{
+      const [dep,wallet,ledger]=await Promise.all([
+        db.prepare(`SELECT status FROM marketplace_callback_test_deposits WHERE id=? AND run_id=?`).bind(d.id,runId).first(),
+        db.prepare(`SELECT available_units FROM marketplace_callback_test_wallets WHERE advertiser_telegram_id=?`).bind(d.owner).first(),
+        db.prepare(`SELECT COUNT(*) AS n,COALESCE(SUM(amount_units),0) AS total FROM marketplace_callback_test_ledger WHERE owner_id=? AND reference_id=?`).bind(d.owner,d.id).first()
+      ]);
+      return {status:dep?.status||null,balance:Number(wallet?.available_units||0),ledgerCount:Number(ledger?.n||0),ledgerUnits:Number(ledger?.total||0)};
+    };
+    try {
+      // 1. Valid provider verification credits exactly the verified amount.
+      {
+        const d=await createDeposit("valid"); const r=await invoke(d,responseFor(d)); const st=await snapshot(d);
+        record("valid_payment_verification",r.status===200&&st.status==="CREDITED"&&st.balance===100000000&&st.ledgerCount===1, {response:r,...st});
+      }
+      // 2. Invalid/single-use token response must not credit anything.
+      {
+        const d=await createDeposit("invalid_token"); const r=await invoke(d,responseFor(d,{valid:false})); const st=await snapshot(d);
+        record("invalid_verification_token_rejected",r.status===400&&st.status==="PENDING"&&st.balance===0&&st.ledgerCount===0,{response:r,...st});
+      }
+      // 3. Merchant identity mismatch is rejected.
+      {
+        const d=await createDeposit("wrong_merchant"); const r=await invoke(d,responseFor(d,{merchant_username:"someone_else"})); const st=await snapshot(d);
+        record("wrong_merchant_rejected",r.status===400&&st.status==="PENDING"&&st.balance===0&&st.ledgerCount===0,{response:r,...st});
+      }
+      // 4. Both submitted and settled currency fields must be USDT.
+      {
+        const d=await createDeposit("wrong_currency"); const r=await invoke(d,responseFor(d,{currency2:"BTC"})); const st=await snapshot(d);
+        record("wrong_currency_rejected",r.status===400&&st.status==="PENDING"&&st.balance===0&&st.ledgerCount===0,{response:r,...st});
+      }
+      // 5. Underpayment is recorded as PARTIALLY_PAID and never credited.
+      {
+        const d=await createDeposit("underpayment",100000000); const r=await invoke(d,responseFor(d,{amount1:"0.75000000",amount2:"0.75000000"})); const st=await snapshot(d);
+        record("underpayment_not_credited",r.status===200&&st.status==="PARTIALLY_PAID"&&st.balance===0&&st.ledgerCount===0,{response:r,...st});
+      }
+      // 6. Overpayment credits actual verified amount, not requested amount.
+      {
+        const d=await createDeposit("overpayment",125000000); const r=await invoke(d,responseFor(d,{amount1:"1.50000000",amount2:"1.50000000"})); const st=await snapshot(d);
+        record("overpayment_credits_actual_amount",r.status===200&&st.status==="CREDITED"&&st.balance===150000000&&st.ledgerUnits===150000000&&st.ledgerCount===1,{response:r,...st});
+      }
+      // 7. Replaying a callback returns OK without another provider lookup or credit.
+      {
+        const d=await createDeposit("repeat"); const verified=responseFor(d); const first=await invoke(d,verified); const second=await invoke(d,verified); const st=await snapshot(d);
+        record("repeated_callback_is_idempotent",first.status===200&&second.status===200&&second.fetchCalls===0&&st.status==="CREDITED"&&st.balance===100000000&&st.ledgerCount===1,{first,second,...st});
+      }
+      // 8. Provider outage and D1 ledger failure both leave the deposit uncredited.
+      {
+        const network=await createDeposit("provider_outage"); const nr=await invoke(network,null,"http_error"); const ns=await snapshot(network);
+        const dbfail=await createDeposit("db_failure"); const verified=responseFor(dbfail); const ref=verified.transaction_id;
+        await db.prepare(`INSERT INTO marketplace_callback_test_ledger (id,owner_type,owner_id,account,amount_units,reference_type,reference_id,idempotency_key,description,created_at) VALUES (?,'ADVERTISER',?,'AVAILABLE',0,'DEPOSIT','seed',?,?,?)`).bind(randomId("fptl"),dbfail.owner,`faucetpay-deposit:${ref}`,"synthetic conflicting idempotency key",unixTime()).run();
+        const dr=await invoke(dbfail,verified); const ds=await snapshot(dbfail);
+        const pass=nr.status===502&&ns.status==="PENDING"&&ns.balance===0&&ns.ledgerCount===0&&dr.status===503&&ds.status==="CONFIRMED"&&ds.balance===0&&ds.ledgerCount===0;
+        record("temporary_provider_and_database_failures_safe",pass,{provider:{response:nr,...ns},database:{response:dr,...ds,preexistingSeedLedger:1}});
+      }
+    } finally {
+      // Avoid LIKE patterns here: D1/SQLite can reject LIKE patterns as too
+      // complex. The run prefix is matched literally with substr instead.
+      const ownerPrefix = `${runId}_`;
+      await db.batch([
+        db.prepare(`DELETE FROM marketplace_callback_test_ledger WHERE substr(owner_id,1,?)=?`).bind(ownerPrefix.length,ownerPrefix),
+        db.prepare(`DELETE FROM marketplace_callback_test_wallets WHERE substr(advertiser_telegram_id,1,?)=?`).bind(ownerPrefix.length,ownerPrefix),
+        db.prepare(`DELETE FROM marketplace_callback_test_deposits WHERE run_id=?`).bind(runId)
+      ]);
+    }
+    const passed=results.filter(x=>x.result==="PASS").length;
+    return jsonResponse({ok:passed===8,test_mode:true,isolated_tables_only:true,faucetpay_contacted:false,mocked_provider_fetch:true,live_marketplace_tables_touched:false,passed,total:8,results,note:"Synthetic callback test records were removed. Dedicated test table definitions remain. Underpayments remain PARTIALLY_PAID and are not aggregated by this callback."},passed===8?200:500);
+  } catch(error) {
+    console.error("Marketplace FaucetPay callback test failed:",error?.message||"unknown error");
+    return jsonResponse({ok:false,error:error.message||"FaucetPay callback tests failed."},error instanceof DeviceAdminError?403:500);
   }
 }
 
