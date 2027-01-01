@@ -2656,6 +2656,7 @@ async function handleMarketplaceDepositDraft(request, env) {
     const {body,user,db} = await marketplaceAuthenticate(request,env);
     const advertiser = await db.prepare(`SELECT status FROM marketplace_advertisers WHERE telegram_id=?`).bind(user.id).first();
     if (!advertiser || advertiser.status !== "ACTIVE") return jsonResponse({ok:false,error:"Open an active advertiser account before creating a test draft."},403);
+    if (body.deposit_warning_accepted !== true) return jsonResponse({ok:false,error:"You must accept the underpayment warning before creating a test deposit draft. Underpayments are not credited or refunded and may be permanently lost."},400);
     const units = marketplaceAmountToUnits(body.amount);
     const clientKey = String(body.idempotency_key || "").trim();
     if (!/^[A-Za-z0-9_-]{16,100}$/.test(clientKey)) return jsonResponse({ok:false,error:"A valid idempotency key is required. Please retry the draft request."},400);
@@ -2668,7 +2669,7 @@ async function handleMarketplaceDepositDraft(request, env) {
     const id = randomId("mdtest");
     const now = unixTime();
     try {
-      await db.prepare(`INSERT INTO marketplace_deposits (id,advertiser_telegram_id,provider,amount_units,status,idempotency_key,provider_payload_json,created_at,updated_at) VALUES (?,?,'FAUCETPAY',?,'CREATED',?,?,?,?)`).bind(id,user.id,units,idempotencyKey,JSON.stringify({test_mode:true,checkout_created:false,note:"Test draft only. No FaucetPay checkout or payment was initiated."}),now,now).run();
+      await db.prepare(`INSERT INTO marketplace_deposits (id,advertiser_telegram_id,provider,amount_units,status,idempotency_key,provider_payload_json,created_at,updated_at) VALUES (?,?,'FAUCETPAY',?,'CREATED',?,?,?,?)`).bind(id,user.id,units,idempotencyKey,JSON.stringify({test_mode:true,checkout_created:false,note:"Test draft only. No FaucetPay checkout or payment was initiated.",advertiser_acceptance:{policy:"FAUCETPAY_UNDERPAYMENT_PERMANENT_LOSS_V1",accepted:true,accepted_at:new Date(now*1000).toISOString(),expected_amount:marketplaceUnitsToAmount(units),currency:"USDT"}}),now,now).run();
       return jsonResponse({ok:true,test_mode:true,checkout_created:false,reused:false,deposit_id:id,status:"CREATED",amount:marketplaceUnitsToAmount(units),message:"Test deposit draft created. No payment was initiated and no wallet funds were credited."});
     } catch (insertError) {
       // A concurrent request with the same key may win the unique-index race.
