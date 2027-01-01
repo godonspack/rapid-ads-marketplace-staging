@@ -290,6 +290,10 @@ export default {
         return await handleAdminMarketplaceFaucetPayCallbackTest(request, env);
       }
 
+      if (path === "/admin/marketplace-faucetpay-checkout-test" && request.method === "POST") {
+        return await handleAdminMarketplaceFaucetPayCheckoutTest(request, env);
+      }
+
       if (path === "/admin/marketplace-campaigns" && request.method === "POST") {
         return await handleAdminMarketplaceCampaigns(request, env);
       }
@@ -2688,11 +2692,29 @@ async function handleMarketplaceDepositCreate(request, env) {
     const id = randomId("md");
     const now = unixTime();
     await db.prepare(`INSERT INTO marketplace_deposits (id,advertiser_telegram_id,provider,amount_units,status,idempotency_key,created_at,updated_at) VALUES (?,?,'FAUCETPAY',?,'PENDING',?,?,?)`).bind(id,user.id,units,`faucetpay-deposit:${id}`,now,now).run();
-    const base = String(env.MARKETPLACE_FRONTEND_URL || "https://rapid-ads-marketplace-staging-frontend.pages.dev/");
-    const callbackUrl = new URL("/faucetpay-merchant-callback", request.url).toString();
-    return jsonResponse({ok:true,deposit_id:id,checkout:{action:"https://faucetpay.io/merchant/webscr",method:"POST",fields:{merchant_username:"godonspack",item_description:"Rapid Ads Marketplace wallet deposit",amount1:marketplaceUnitsToAmount(units),currency1:"USDT",currency2:"USDT",custom:id,callback_url:callbackUrl,success_url:base+"?marketplace_deposit=success",cancel_url:base+"?marketplace_deposit=cancel"}}});
+    return jsonResponse({ok:true,deposit_id:id,checkout:buildFaucetPayMerchantCheckout(request,env,units,id)});
   } catch(error) { return jsonResponse({ok:false,error:error.message||"Unable to create deposit."},400); }
 }
+function buildFaucetPayMerchantCheckout(request,env,amountUnits,depositId) {
+  const base = String(env.MARKETPLACE_FRONTEND_URL || "https://rapid-ads-marketplace-staging-frontend.pages.dev/").replace(/\\/$/,"");
+  const callbackUrl = new URL("/faucetpay-merchant-callback", request.url).toString();
+  return {
+    action:"https://faucetpay.io/merchant/webscr",
+    method:"POST",
+    fields:{
+      merchant_username:"godonspack",
+      item_description:"Rapid Ads Marketplace wallet deposit",
+      amount1:marketplaceUnitsToAmount(amountUnits),
+      currency1:"USDT",
+      currency2:"USDT",
+      custom:depositId,
+      callback_url:callbackUrl,
+      success_url:base+"?marketplace_deposit=success",
+      cancel_url:base+"?marketplace_deposit=cancel"
+    }
+  };
+}
+
 async function handleFaucetPayMerchantCallback(request,env) {
   return await processFaucetPayMerchantCallback(request, env, {
     depositsTable: "marketplace_deposits",
@@ -3197,6 +3219,57 @@ async function handleAdminMarketplaceAtomicCreditTest(request, env) {
   }
 }
 
+
+
+// ADMIN: MOCKED FAUCETPAY CHECKOUT PARAMETER TEST
+// Exercises the exact checkout builder used by the live deposit-create handler.
+// It performs no D1 reads/writes, creates no deposit, and never contacts FaucetPay.
+async function handleAdminMarketplaceFaucetPayCheckoutTest(request,env) {
+  try {
+    if (env.FAUCETPAY_MERCHANT_TEST_MODE !== "true") return jsonResponse({ok:false,error:"Checkout tests require FAUCETPAY_MERCHANT_TEST_MODE=true."},403);
+    if (env.FAUCETPAY_MERCHANT_ENABLED === "true") return jsonResponse({ok:false,error:"Checkout tests are disabled while merchant deposits are enabled."},403);
+    await marketplaceAuthenticateAdmin(request,env);
+
+    const results=[];
+    const record=(name,passed,detail)=>results.push({test:name,result:passed?"PASS":"FAIL",detail});
+    const fakeRequest=new Request("https://rapid-ads-marketplace-staging.godwinjohn451.workers.dev/admin/marketplace-faucetpay-checkout-test",{method:"POST"});
+    const envForTest={...env,MARKETPLACE_FRONTEND_URL:"https://rapid-ads-marketplace-staging-frontend.pages.dev/"};
+    const id="md_123e4567-e89b-42d3-a456-426614174000";
+    const checkout=buildFaucetPayMerchantCheckout(fakeRequest,envForTest,100000000,id);
+    const f=checkout.fields;
+
+    record("checkout_endpoint_and_method",checkout.action==="https://faucetpay.io/merchant/webscr"&&checkout.method==="POST",{action:checkout.action,method:checkout.method});
+    record("merchant_username_correct",f.merchant_username==="godonspack",{merchant_username:f.merchant_username});
+    record("one_usdt_amount_formatted",f.amount1==="1.00000000",{amount1:f.amount1});
+    record("both_currency_fields_usdt",f.currency1==="USDT"&&f.currency2==="USDT",{currency1:f.currency1,currency2:f.currency2});
+    record("unique_deposit_id_passed_as_custom",f.custom===id&&/^md_[0-9a-f-]{36}$/i.test(f.custom),{custom:f.custom});
+    record("callback_url_points_to_staging_worker",f.callback_url==="https://rapid-ads-marketplace-staging.godwinjohn451.workers.dev/faucetpay-merchant-callback",{callback_url:f.callback_url});
+    record("success_return_url_correct",f.success_url==="https://rapid-ads-marketplace-staging-frontend.pages.dev/?marketplace_deposit=success",{success_url:f.success_url});
+    record("cancel_return_url_correct",f.cancel_url==="https://rapid-ads-marketplace-staging-frontend.pages.dev/?marketplace_deposit=cancel",{cancel_url:f.cancel_url});
+
+    const fractionalId="md_123e4567-e89b-42d3-a456-426614174001";
+    const fractional=buildFaucetPayMerchantCheckout(fakeRequest,envForTest,234567890,fractionalId);
+    record("arbitrary_usdt_amount_preserves_eight_decimals",fractional.fields.amount1==="2.34567890",{amount1:fractional.fields.amount1});
+
+    const passed=results.filter(x=>x.result==="PASS").length;
+    return jsonResponse({
+      ok:passed===results.length,
+      test_mode:true,
+      mocked_checkout_builder:true,
+      faucetpay_contacted:false,
+      live_marketplace_tables_touched:false,
+      deposit_created:false,
+      wallet_credited:false,
+      passed,
+      total:results.length,
+      results,
+      note:"The exact checkout builder used by deposit-create was tested with synthetic values. No provider request or database operation was performed."
+    },passed===results.length?200:500);
+  } catch(error) {
+    console.error("Marketplace FaucetPay checkout test failed:",error?.message||"unknown error");
+    return jsonResponse({ok:false,error:error.message||"FaucetPay checkout tests failed."},error instanceof DeviceAdminError?403:500);
+  }
+}
 
 // ADMIN: ISOLATED FAUCETPAY CALLBACK INTEGRATION TEST HARNESS
 // Runs the real shared callback processor with a mocked provider fetch and
