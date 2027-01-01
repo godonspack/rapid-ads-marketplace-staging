@@ -1,17 +1,19 @@
 {
-"$schema": "node_modules/wrangler/config-schema.json",
-"name": "rapid-ads-marketplace-staging",
-"main": "index.js",
-"compatibility_date": "2026-12-30",
-"workers_dev": true,
-"vars": {
-"FAUCETPAY_MERCHANT_TEST_MODE": "true"
-},
-"d1_databases": [
-{
-"binding": "RAPID_ADS_DB",
-"database_name": "rapid-ads-marketplace-staging-db",
-"database_id": "156a485a-f749-4529-b613-fce3ecc104cc"
-}
-]
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "rapid-ads-marketplace-staging",
+  "main": "index.js",
+  "compatibility_date": "2026-12-30",
+  "workers_dev": true,
+  "vars": {
+    "FAUCETPAY_MERCHANT_TEST_MODE": "true",
+    "MARKETPLACE_ENV": "staging",
+    "MARKETPLACE_STAGING_TEST_CREDIT_ENABLED": "true"
+  },
+  "d1_databases": [
+    {
+      "binding": "RAPID_ADS_DB",
+      "database_name": "rapid-ads-marketplace-staging-db",
+      "database_id": "156a485a-f749-4529-b613-fce3ecc104cc"
+    }
+  ]
 }
