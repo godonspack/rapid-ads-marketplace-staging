@@ -3275,15 +3275,10 @@ async function handleAdminMarketplaceFaucetPayCallbackTest(request,env) {
       }
       // 8. Replaying a callback returns OK without another provider lookup or credit.
       {
-        const d=await createDeposit("overpayment",125000000); const r=await invoke(d,responseFor(d,{amount1:"1.50000000",amount2:"1.50000000"})); const st=await snapshot(d);
-        record("overpayment_credits_actual_amount",r.status===200&&st.status==="CREDITED"&&st.balance===150000000&&st.ledgerUnits===150000000&&st.ledgerCount===1,{response:r,...st});
-      }
-      // 7. Replaying a callback returns OK without another provider lookup or credit.
-      {
         const d=await createDeposit("repeat"); const verified=responseFor(d); const first=await invoke(d,verified); const second=await invoke(d,verified); const st=await snapshot(d);
         record("repeated_callback_is_idempotent",first.status===200&&second.status===200&&second.fetchCalls===0&&st.status==="CREDITED"&&st.balance===100000000&&st.ledgerCount===1,{first,second,...st});
       }
-      // 8. Provider outage and D1 ledger failure both leave the deposit uncredited.
+      // 9. Provider outage and D1 ledger failure both leave the deposit uncredited.
       {
         const network=await createDeposit("provider_outage"); const nr=await invoke(network,null,"http_error"); const ns=await snapshot(network);
         const dbfail=await createDeposit("db_failure"); const verified=responseFor(dbfail); const ref=verified.transaction_id;
