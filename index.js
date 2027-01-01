@@ -2727,7 +2727,13 @@ async function processFaucetPayMerchantCallback(request,env,options) {
       if (!verifyResponse.ok) return fail("FaucetPay verification unavailable",502);
       const verified = await verifyResponse.json();
       if (verified.valid !== true || String(verified.merchant_username||"").toLowerCase() !== "godonspack" || String(verified.custom||"") !== depositId || String(verified.currency1||"").toUpperCase() !== "USDT" || String(verified.currency2||"").toUpperCase() !== "USDT" || !String(verified.transaction_id||"")) return fail("Payment verification did not match this deposit",400);
+      // Rapid Ads pins both pricing and payment currency to USDT. FaucetPay's
+      // verified amount1 is the amount in the merchant's pricing currency;
+      // amount2 is the amount paid in the selected coin. With USDT -> USDT,
+      // both verified amounts must agree before any wallet credit is allowed.
       const paidUnits = marketplacePaymentAmountToUnits(verified.amount1);
+      const receivedCoinUnits = marketplacePaymentAmountToUnits(verified.amount2);
+      if (paidUnits !== receivedCoinUnits) return fail("Verified USDT payment amounts do not match",400);
       if (paidUnits < Number(deposit.amount_units)) {
         await db.prepare(`UPDATE ${depositsTable} SET status='PARTIALLY_PAID',provider_payload_json=?,updated_at=? WHERE id=? AND status='PENDING'`).bind(JSON.stringify(verified),unixTime(),depositId).run();
         return new Response("Payment amount is below the requested deposit",{status:200});
@@ -3252,12 +3258,22 @@ async function handleAdminMarketplaceFaucetPayCallbackTest(request,env) {
         const d=await createDeposit("wrong_currency"); const r=await invoke(d,responseFor(d,{currency2:"BTC"})); const st=await snapshot(d);
         record("wrong_currency_rejected",r.status===400&&st.status==="PENDING"&&st.balance===0&&st.ledgerCount===0,{response:r,...st});
       }
-      // 5. Underpayment is recorded as PARTIALLY_PAID and never credited.
+      // 5. With USDT pinned as both currencies, mismatched verified amounts are rejected.
+      {
+        const d=await createDeposit("amount_mismatch"); const r=await invoke(d,responseFor(d,{amount1:"1.00000000",amount2:"0.99000000"})); const st=await snapshot(d);
+        record("mismatched_usdt_amounts_rejected",r.status===400&&st.status==="PENDING"&&st.balance===0&&st.ledgerCount===0,{response:r,...st});
+      }
+      // 6. Underpayment is recorded as PARTIALLY_PAID and never credited.
       {
         const d=await createDeposit("underpayment",100000000); const r=await invoke(d,responseFor(d,{amount1:"0.75000000",amount2:"0.75000000"})); const st=await snapshot(d);
         record("underpayment_not_credited",r.status===200&&st.status==="PARTIALLY_PAID"&&st.balance===0&&st.ledgerCount===0,{response:r,...st});
       }
-      // 6. Overpayment credits actual verified amount, not requested amount.
+      // 7. Overpayment credits actual verified USDT settlement, not requested amount.
+      {
+        const d=await createDeposit("overpayment",125000000); const r=await invoke(d,responseFor(d,{amount1:"1.50000000",amount2:"1.50000000"})); const st=await snapshot(d);
+        record("overpayment_credits_actual_amount",r.status===200&&st.status==="CREDITED"&&st.balance===150000000&&st.ledgerUnits===150000000&&st.ledgerCount===1,{response:r,...st});
+      }
+      // 8. Replaying a callback returns OK without another provider lookup or credit.
       {
         const d=await createDeposit("overpayment",125000000); const r=await invoke(d,responseFor(d,{amount1:"1.50000000",amount2:"1.50000000"})); const st=await snapshot(d);
         record("overpayment_credits_actual_amount",r.status===200&&st.status==="CREDITED"&&st.balance===150000000&&st.ledgerUnits===150000000&&st.ledgerCount===1,{response:r,...st});
@@ -3287,7 +3303,7 @@ async function handleAdminMarketplaceFaucetPayCallbackTest(request,env) {
       ]);
     }
     const passed=results.filter(x=>x.result==="PASS").length;
-    return jsonResponse({ok:passed===8,test_mode:true,isolated_tables_only:true,faucetpay_contacted:false,mocked_provider_fetch:true,live_marketplace_tables_touched:false,passed,total:8,results,note:"Synthetic callback test records were removed. Dedicated test table definitions remain. Underpayments remain PARTIALLY_PAID and are not aggregated by this callback."},passed===8?200:500);
+    return jsonResponse({ok:passed===9,test_mode:true,isolated_tables_only:true,faucetpay_contacted:false,mocked_provider_fetch:true,live_marketplace_tables_touched:false,passed,total:9,results,note:"Synthetic callback test records were removed. Dedicated test table definitions remain. Underpayments remain PARTIALLY_PAID and are not aggregated by this callback."},passed===9?200:500);
   } catch(error) {
     console.error("Marketplace FaucetPay callback test failed:",error?.message||"unknown error");
     return jsonResponse({ok:false,error:error.message||"FaucetPay callback tests failed."},error instanceof DeviceAdminError?403:500);
